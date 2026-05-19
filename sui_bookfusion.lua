@@ -1,34 +1,22 @@
 -- sui_bookfusion.lua — Simple UI / BookFusion tab
 -- Native-feeling fullscreen widget that surfaces the user's BookFusion library
--- (Currently Reading carousel, Plan to Read & Favorites grid subpages) without
--- duplicating any logic from bookfusion.koplugin — it calls the live BF plugin
--- instance registered on the FileManager under `fm.bookfusion`.
+-- (Currently Reading carousel, Plan to Read & Favorites grid subpages, in-place
+-- search) without duplicating logic from bookfusion.koplugin — it calls the
+-- live BF plugin instance registered on the FileManager under `fm.bookfusion`.
 --
 -- File layout (sections marked with banners below):
---   1. Settings   — knobs for scale & cols, ready for a future settings UI.
+--   1. Settings   — scale/count knobs read from sui_store.
 --   2. Cache      — LuaSettings-backed persistence for the three lists.
 --   3. Data       — thin shims over fm.bookfusion (api, settings, browser).
 --   4. Covers     — in-memory + disk cache + async download of cover_urls.
 --   5. Tile       — BookTile InputContainer (cover + title + optional pct).
 --   6. Widget     — fullscreen landing + subpages; InputContainer-based.
---   7. Module API — entry point called by sui_bottombar's navigate branch.
+--   7. Module API — entry point called from sui_quickactions.
 --
--- Design (v2, rewritten from the Menu-based v1):
---   • InputContainer subclass mirroring sui_homescreen's pattern: we build
---     our own TitleBar + content FrameContainer, so the whole page fits one
---     screen with no scrolling.  SUI's navbar is still injected automatically
---     thanks to `name = "bookfusion"` being in sui_patches' INJECT_NAMES.
---   • Landing page: header, "Currently Reading" carousel (N-per-page with
---     left/right arrows; full row centred, partial last row left-aligned),
---     "Plan to Read" and "Favorites" buttons.
---   • Subpages (TBR / Favorites): grid of cover+title tiles with pagination.
---   • All sizes flow from four scale/count settings so a future settings
---     panel can expose them without touching this file's layout code.
---
--- Later TODOs (out of scope for v2):
---   • Per-book "already downloaded" indicator on tiles.
---   • In-place search on the landing (separate InputDialog flow).
---   • SUI-side settings panel (scale/cols/cache-TTL/list toggles).
+-- The widget mirrors sui_homescreen's pattern: builds its own TitleBar +
+-- content FrameContainer so a whole page fits one screen with no scrolling.
+-- SUI's navbar is injected automatically via sui_patches' INJECT_NAMES match
+-- on `name = "bookfusion"`.
 
 local Blitbuffer      = require("ffi/blitbuffer")
 local Button          = require("ui/widget/button")
@@ -76,68 +64,34 @@ M._instance = nil
 
 -- ===========================================================================
 -- 1. SETTINGS
--- ---------------------------------------------------------------------------
--- Four tunables exposed via Settings.*; each defaulted in code but ready for a
--- future SUI settings panel.  Using the `navbar_bookfusion_` prefix keeps the
--- keys namespaced alongside the rest of SUI's settings.
 -- ===========================================================================
 
 local Settings = {}
 
--- Cover scale only exists for the landing page's Currently Reading
--- carousel.  The folder/search grid sizes its covers purely from
--- grid_rows × grid_cols and the screen dimensions — no scale knob there.
-local SETK_COVER_SCALE_CR   = "navbar_bookfusion_cover_scale_cr"    -- float, 0.5 .. 1.6  (carousel)
--- Text-size knobs split per surface.  Cover titles in the carousel can
--- be sized independently of cover titles in the folder grid (two
--- different contexts — carousel tiles are bigger, with more horizontal
--- room; folder tiles are small and tight).  `label_scale` covers UI
--- chrome — section headings ("Currently Reading", "Folders"), folder
--- nav buttons, the pager "1 / 3", and empty-state copy.  The TitleBar
--- sits outside all three; KOReader's TitleBar picks its own metrics.
+local SETK_COVER_SCALE_CR    = "navbar_bookfusion_cover_scale_cr"    -- float, 0.5 .. 1.6  (carousel)
 local SETK_TEXT_SCALE_CR     = "navbar_bookfusion_text_scale_cr"     -- float, 0.6 .. 1.6  (carousel)
 local SETK_TEXT_SCALE_FOLDER = "navbar_bookfusion_text_scale_folder" -- float, 0.6 .. 1.6  (folder grid)
-local SETK_LABEL_SCALE      = "navbar_bookfusion_label_scale"       -- float, 0.6 .. 1.6
--- Per-surface visibility toggles — let users hide metadata they don't
--- want eating tile budget.  When any of these is off, the cover grows
--- to absorb the freed vertical space (see _buildLanding / _buildSubpage
--- tile_h math).  All default on.
-local SETK_SHOW_CR_TITLE    = "navbar_bookfusion_show_cr_title"     -- bool  (carousel)
-local SETK_SHOW_CR_PROGRESS = "navbar_bookfusion_show_cr_progress"  -- bool  (carousel)
--- Progress-indicator style for the carousel:
---   "bar"     — LineWidget track + fill under the cover (default).
---   "overlay" — round "XX %" badge half-overlapping the cover's bottom
---               edge, modeled after `module_recent.lua`'s
---               "Percentage overlay on cover" setting.  When "overlay"
---               is active the bar widget is skipped so the two don't
---               stack.
+local SETK_LABEL_SCALE       = "navbar_bookfusion_label_scale"       -- float, 0.6 .. 1.6
+local SETK_SHOW_CR_TITLE     = "navbar_bookfusion_show_cr_title"     -- bool  (carousel)
+local SETK_SHOW_CR_PROGRESS  = "navbar_bookfusion_show_cr_progress"  -- bool  (carousel)
+-- "bar" draws a LineWidget under the cover; "overlay" draws a round "XX %"
+-- badge half-overlapping the cover's bottom edge. When "overlay" is active
+-- the bar is skipped so the two don't stack.
 local SETK_CR_PROGRESS_STYLE = "navbar_bookfusion_cr_progress_style" -- "bar" | "overlay"
-local SETK_SHOW_CR_PAGER    = "navbar_bookfusion_show_cr_pager"     -- bool  (carousel)
+local SETK_SHOW_CR_PAGER     = "navbar_bookfusion_show_cr_pager"     -- bool  (carousel)
 local SETK_SHOW_FOLDER_TITLE = "navbar_bookfusion_show_folder_title" -- bool (folder grid)
--- Carousel column count is auto-derived from SETK_COVER_SCALE_CR + screen
--- width in _buildLanding, so there's no stand-alone cr_cols key anymore.
-local SETK_GRID_COLS        = "navbar_bookfusion_grid_cols"         -- int,   1 .. 7
-local SETK_GRID_ROWS        = "navbar_bookfusion_grid_rows"         -- int,   1 .. 6
--- Search fetch floor: target min books per API call for in-place search.
--- Actual fetch_size rounds up to the nearest multiple of the display grid
--- (grid_rows × grid_cols) so every fetch ends on a clean display-page
--- boundary.  Hidden knob — not exposed in a settings UI.
-local SETK_SEARCH_MIN_FETCH = "navbar_bookfusion_search_min_fetch"  -- int,   8 .. 100
--- Uniform covers: when true, every cover renders at the same tile shape by
--- scaling-to-fill + center-cropping overflow.  When false, each cover keeps
--- its native aspect ratio (best-fit + letterbox).  Default true — planned
--- toggle lives under SimpleUI › Library › Uniform covers.
-local SETK_UNIFORM_COVERS   = "navbar_bookfusion_uniform_covers"    -- bool
--- Download indicators — PLACEHOLDER for a future feature that marks
--- already-downloaded books on tiles (e.g. a badge, icon, or outline).
--- Readers are wired so callers can already gate the render path, but no
--- render path exists yet.  Two independent keys:
---   • global : default on — controls the landing + subpage grids.
---   • search : default on — controls the search results grid.  Split
---     so users can suppress the badge during search (where the indicator
---     is arguably less useful) without losing it elsewhere.
-local SETK_DL_IND_GLOBAL    = "navbar_bookfusion_dl_ind"            -- bool
-local SETK_DL_IND_SEARCH    = "navbar_bookfusion_dl_ind_search"     -- bool
+local SETK_GRID_COLS         = "navbar_bookfusion_grid_cols"         -- int,   1 .. 7
+local SETK_GRID_ROWS         = "navbar_bookfusion_grid_rows"         -- int,   1 .. 6
+-- Hidden knob: actual fetch_size rounds up to the nearest multiple of the
+-- display grid (grid_rows × grid_cols) so every fetch ends on a clean
+-- display-page boundary.
+local SETK_SEARCH_MIN_FETCH  = "navbar_bookfusion_search_min_fetch"  -- int,   8 .. 100
+local SETK_UNIFORM_COVERS    = "navbar_bookfusion_uniform_covers"    -- bool
+-- Two independent toggles for the "already downloaded" cloud badge — global
+-- (landing + subpage grids) and search-specific, so the badge can be
+-- suppressed in search without losing it elsewhere.
+local SETK_DL_IND_GLOBAL     = "navbar_bookfusion_dl_ind"            -- bool
+local SETK_DL_IND_SEARCH     = "navbar_bookfusion_dl_ind_search"     -- bool
 
 local function _clamp(v, lo, hi)
     if v < lo then return lo elseif v > hi then return hi end
@@ -160,10 +114,8 @@ function Settings.coverScaleCarousel() return _readNum(SETK_COVER_SCALE_CR, 1.0,
 function Settings.textScaleCarousel()  return _readNum(SETK_TEXT_SCALE_CR,     1.0, 0.6, 1.6) end
 function Settings.textScaleFolder()    return _readNum(SETK_TEXT_SCALE_FOLDER, 1.0, 0.6, 1.6) end
 function Settings.labelScale()         return _readNum(SETK_LABEL_SCALE,   1.0, 0.6, 1.6) end
--- Default-true visibility toggles.
 function Settings.showCarouselTitle()    return SUISettings:nilOrTrue(SETK_SHOW_CR_TITLE) end
 function Settings.showCarouselProgress() return SUISettings:nilOrTrue(SETK_SHOW_CR_PROGRESS) end
--- "bar" | "overlay"; unknown / unset values fall back to "bar".
 function Settings.progressStyleCarousel()
     local v = SUISettings:readSetting(SETK_CR_PROGRESS_STYLE)
     return v == "overlay" and "overlay" or "bar"
@@ -173,14 +125,12 @@ function Settings.showFolderTitle()      return SUISettings:nilOrTrue(SETK_SHOW_
 function Settings.gridCols()       return math.floor(_readNum(SETK_GRID_COLS,        4,  1,   7)) end
 function Settings.gridRows()       return math.floor(_readNum(SETK_GRID_ROWS,        2,  1,   6)) end
 function Settings.searchMinFetch() return math.floor(_readNum(SETK_SEARCH_MIN_FETCH, 20, 8, 100)) end
--- Default-true: absent key / nil / truthy → uniform ON; explicit false → OFF.
 function Settings.uniformCovers()         return SUISettings:nilOrTrue(SETK_UNIFORM_COVERS) end
--- Placeholder readers — render path will gate on these when the feature lands.
 function Settings.showDownloadIndicators()       return SUISettings:nilOrTrue(SETK_DL_IND_GLOBAL) end
 function Settings.showDownloadIndicatorsSearch() return SUISettings:nilOrTrue(SETK_DL_IND_SEARCH) end
 
--- Key exports so the settings-menu module can read/write via saveSetting
--- without duplicating the "navbar_bookfusion_…" string constants.
+-- Key constants exported for sui_bookfusion_settings to write via saveSetting
+-- without duplicating the navbar_bookfusion_* strings.
 Settings.KEYS = {
     COVER_SCALE_CR      = SETK_COVER_SCALE_CR,
     TEXT_SCALE_CR       = SETK_TEXT_SCALE_CR,
@@ -198,10 +148,9 @@ Settings.KEYS = {
     DL_IND_SEARCH       = SETK_DL_IND_SEARCH,
 }
 
--- Derived: books per API call for the current search session.
--- Rounds `searchMinFetch()` up to the nearest multiple of the display grid,
--- so every fetched chunk ends on a display-page boundary — we never show
--- "last row has 3 of 8 slots filled, tap › to get the rest".
+-- Rounds searchMinFetch() up to the nearest multiple of the display grid so
+-- every fetched chunk ends on a display-page boundary (never "last row has
+-- 3 of 8 slots filled, tap › to get the rest").
 function Settings.searchFetchSize(per_display_page)
     if not per_display_page or per_display_page < 1 then per_display_page = 1 end
     local min_fetch = Settings.searchMinFetch()
@@ -209,12 +158,9 @@ function Settings.searchFetchSize(per_display_page)
 end
 
 -- ===========================================================================
--- 2. CACHE
--- ---------------------------------------------------------------------------
--- LuaSettings-backed persistence for the three landing lists.  Survives
--- restarts; stored at <DataStorage>/simpleui_bookfusion_cache.lua.
--- Book records are slimmed to only the fields we render or need to delegate
--- back to the BookFusion plugin.
+-- 2. CACHE — LuaSettings-backed persistence at
+-- <DataStorage>/simpleui_bookfusion_cache.lua. Book records are slimmed to
+-- only the fields we render or need to delegate back to the BookFusion plugin.
 -- ===========================================================================
 
 local Cache = {}
@@ -267,10 +213,8 @@ function Cache.put(k, books)
         for i = 1, #books do
             local b = books[i]
             if type(b) == "table" and b.id then
-                -- Raw API shape: `book.cover = { url, width, height }` — see
-                -- bookfusion.koplugin/bf_browser.lua:271-280 for reference.
-                -- Flatten to our cache row so the widget doesn't have to
-                -- re-traverse the nested table on every paint.
+                -- Raw API has `book.cover = { url, width, height }` — flatten
+                -- so the widget doesn't re-traverse the nested table on paint.
                 local cover = b.cover
                 slim[#slim + 1] = {
                     id            = b.id,
@@ -281,9 +225,9 @@ function Cache.put(k, books)
                     cover_h       = cover and cover.height or b.cover_h,
                     percentage    = b.percentage,
                     format        = b.format,
-                    -- Preserved so bf_downloader.downloadBook can render its
-                    -- "13.0 MB" subtitle and drive the progress bar — without
-                    -- it the popup degrades to just a "Downloading …" line.
+                    -- bf_downloader.downloadBook needs this for the "13.0 MB"
+                    -- subtitle and progress bar; without it the popup degrades
+                    -- to a bare "Downloading…" line.
                     download_size = b.download_size,
                 }
             end
@@ -300,19 +244,14 @@ function Cache.isStale(k, ttl)
 end
 
 -- ===========================================================================
--- 3. DATA BRIDGE
--- ---------------------------------------------------------------------------
--- Reaches the live bookfusion.koplugin instance registered on the FM (or RUI)
--- as `.bookfusion` (plugins expose themselves under self.name; see
--- bookfusion/main.lua:6).  Every call pcall-guards so missing plugin =>
--- friendly empty state rather than crash.
+-- 3. DATA BRIDGE — reaches the live bookfusion.koplugin instance registered
+-- on the FM (or ReaderUI) as `.bookfusion`. Every call pcall-guards so a
+-- missing plugin yields an empty state instead of a crash.
 --
--- The full BookFusion API contract — every endpoint, request/response shape,
--- pagination rules, and the "watch out for this" traps (nested `cover`,
--- polymorphic `authors`, 4-decimal `percentage`) — is documented in
--- ../BOOKFUSION_API.md (one level above this plugin, in the BookFusion root).
--- Read that before touching any of the Data.* helpers below or the Cache.put
--- flattener above.
+-- API contract (endpoints, request/response shapes, pagination, and traps
+-- around nested `cover`, polymorphic `authors`, 4-decimal `percentage`) is
+-- in ../BOOKFUSION_API.md — read that before changing any Data.* helper or
+-- the Cache.put flattener above.
 -- ===========================================================================
 
 local Data = {}
@@ -336,11 +275,9 @@ end
 
 function Data.api() local p = Data.getPlugin(); return p and p.api or nil end
 
--- Mirror the official plugin's "is this book already on disk?" test
--- (bf_browser.lua:283).  Builds the filepath via Downloader.getDownloadDir
--- + Downloader.buildFilename, then probes with lfs.  Uses the BF plugin's
--- own settings object (preserves the user's custom download dir) with a
--- G_reader_settings fallback when bf_settings isn't available.
+-- Mirrors bf_browser's "is this book already on disk?" probe. Uses the BF
+-- plugin's own settings object when available so the user's custom download
+-- dir is honored.
 function Data.isDownloaded(book)
     if not book or not book.id then return false end
     local ok_dl, Downloader = pcall(require, "bf_downloader")
@@ -362,19 +299,10 @@ function Data.startLink()
     return ok
 end
 
--- Open the BookFusion plugin's native browser popup.
---
--- We build the Browser ourselves instead of calling `p:onSearchBooks()`:
--- the BF plugin's method constructs a fresh `Browser` local to the
--- function and drops the reference on return, relying on Lua's GC to keep
--- the instance alive via the closures captured inside `browser._menu`.
--- That worked fine for BF's own tools-menu entry (the tools menu closes
--- before the browser opens, so there are no live competing widgets) but
--- reliably dropped the popup when invoked from inside our BookFusionTab's
--- button callback — the browser was getting collected before its menu
--- could paint.  Holding the Browser on our module upvalue fixes it and
--- still cleans up on next open (or when the user closes our tab) because
--- the close_callback nils self._menu / we overwrite the reference here.
+-- We hold the Browser on a module upvalue instead of letting onSearchBooks
+-- build a local one: when launched from inside the BookFusionTab callback,
+-- a function-local Browser is GC'd before its menu can paint. Stays alive
+-- until the next open (or tab close) overwrites the reference.
 local _bf_browser_instance = nil
 function Data.openBrowser()
     local p = Data.getPlugin()
@@ -403,19 +331,13 @@ function Data.openBrowser()
     return true
 end
 
--- Instantiate a throwaway Browser with the live api+settings so its
--- onSelectBook() (download-or-open) flow runs without owning a visible
--- Menu.  When `on_change` is given, it fires after a filesystem-mutating
--- operation (successful download OR confirmed "Remove from device") so
--- the caller can repaint — e.g. to flip the download indicator's state.
---
--- How the hook works: bf_browser.lua calls `self:refreshBookList()` in
--- both paths (downloader callback at line 413, remove ok_callback at
--- line 447), gated on `self._view == "books"`.  We set that flag on
--- our throwaway Browser and monkey-patch refreshBookList to call our
--- on_change instead.  This preserves the plugin's own guard logic
--- (Read/Cancel/etc. don't trigger it) without us reimplementing the
--- download + remove dialog flow.
+-- Run bf_browser's onSelectBook (download-or-open) without owning a visible
+-- Menu. The on_change hook fires after a filesystem-mutating op (successful
+-- download OR confirmed "Remove from device") so the caller can repaint
+-- — implemented by setting `_view = "books"` and stubbing `refreshBookList`
+-- on a throwaway Browser, which lets us piggyback on the plugin's own
+-- "did the disk state change?" guard logic without reimplementing the
+-- dialog flow.
 function Data.selectBook(book, on_change)
     local p = Data.getPlugin()
     if not p or not book then return false end
@@ -461,17 +383,11 @@ function Data.fetchListAll(params, cb, opts)
             if page > 200 then break end
         end
 
-        -- Optional progress enrichment: `/books/search` doesn't return
-        -- reading progress (only book metadata), so when the caller needs
-        -- it (e.g. Currently Reading) we follow up with one
-        -- `api:getReadingPosition(id)` per book and attach `.percentage`
-        -- as a 0..1 fraction (server sends 0..100.0000).  404 is
-        -- whitelisted inside bf_api → (ok=true, data=nil) meaning "no
-        -- remote position yet" → we simply leave percentage nil.
-        --
-        -- Cost: N serial HTTP GETs.  Acceptable for Currently Reading
-        -- (usually ≤10 books); don't enable this for TBR / Favourites
-        -- where we wouldn't render the bar anyway.
+        -- /books/search returns metadata only — no reading progress. When
+        -- the caller asks for it, follow up with one getReadingPosition per
+        -- book and attach `.percentage` as a 0..1 fraction (server sends
+        -- 0..100.0000). 404 means "no remote position yet" → leave nil.
+        -- N serial GETs — only enable for short lists like Currently Reading.
         if opts and opts.with_progress then
             for i = 1, #all do
                 local b = all[i]
@@ -492,17 +408,9 @@ function Data.fetchListAll(params, cb, opts)
     end)
 end
 
--- Single-page search fetch.
---
--- Used by the in-place search flow, which — unlike `fetchListAll` — needs
--- to paginate ONE page at a time so the first results paint as soon as
--- possible and we don't over-fetch when the user only looks at page 1.
---
--- cb signature: `cb(ok, books, pagination)`
---   books      = Book[] (array) for this API page
---   pagination = { page, per_page, total } from the response headers
--- Deferred via scheduleIn(0, ...) so the caller's UI update (popup, etc.)
--- can paint before the HTTP round-trip blocks.
+-- One-page-at-a-time variant for in-place search, so the first results paint
+-- as soon as possible and we don't over-fetch when the user only looks at
+-- page 1. cb is `(ok, books, pagination)`.
 function Data.searchPage(query, api_page, per_page, cb)
     local api = Data.api()
     if not api then if cb then cb(false, "api_unavailable") end; return end
@@ -518,36 +426,26 @@ function Data.searchPage(query, api_page, per_page, cb)
 end
 
 -- ===========================================================================
--- 4. COVERS
--- ---------------------------------------------------------------------------
--- Three-tier cover resolution:
+-- 4. COVERS — three-tier cover resolution:
 --   L0: in-memory BlitBuffer keyed by (url, w, h)  → instant re-render
---   L1: disk bytes from bookfusion.koplugin/bf_covercache (shared cache
---       reachable via require() thanks to pluginloader adding BF's dir to
---       package.path) → decode + return
+--   L1: disk bytes from bookfusion.koplugin/bf_covercache → decode + return
 --   L2: HTTP fetch via bf_image_loader (async, Trapper subprocess) → on
 --       success, write to disk cache and fire callback to repaint.
 --
--- TODO (cover loading reliability): bf_image_loader uses Trapper's
--- `dismissableRunInSubprocess`, so any user input during a sync kills the
--- in-flight download and the URL stays un-cached.  If the user keeps tapping
--- across refreshes, the same covers never land on disk and stay as
--- placeholders.  Needs a fix later — either make the sync non-dismissable,
--- or retry the dismissed URLs automatically on the next _prefetchVisibleCovers
--- pass instead of relying on the user to trigger another manual refresh.
+-- Known limitation: bf_image_loader uses Trapper's dismissableRunInSubprocess,
+-- so any user input during a sync kills the in-flight download and the URL
+-- stays un-cached. Covers may need multiple refreshes to land on disk when
+-- the user is actively interacting.
 -- ===========================================================================
 
 local Covers = {}
 
 local _bb_cache = {}  -- key = url  → { bb, w, h }
 
--- Try L0 + L1 synchronously; never triggers network.
--- We decode at the API-reported cover_w × cover_h (mirroring bf_listmenu:546-548).
--- This is important: renderImageData without explicit dims returns a BB whose
--- memory is *owned by the JPEG document* (Pic.openJPGDocumentFromData) — when
--- the document goes out of scope the pixel data becomes invalid and the cover
--- paints as solid black.  Passing explicit w×h forces scaleBlitBuffer to
--- allocate a fresh independent BB which we own outright.
+-- Try L0 + L1 synchronously; never triggers network. Always pass explicit
+-- w×h to renderImageData: without dims, the returned BB's memory is owned
+-- by the JPEG document and paints as solid black once the document is GC'd.
+-- Explicit dims force scaleBlitBuffer to allocate a fresh BB we own.
 function Covers.getBB(url, api_w, api_h)
     if not url or url == "" then return nil end
     local entry = _bb_cache[url]
@@ -590,33 +488,18 @@ function Covers.getBB(url, api_w, api_h)
     return new_bb, actual_w, actual_h
 end
 
--- Kick off async fetch for each url not yet on disk.  `on_done(url)` fires on
+-- Kick off async fetch for each url not yet on disk. `on_done(url)` fires on
 -- the main thread after each cover is cached — caller repaints the tile.
 -- Returns a halt fn that cancels the pending queue.
 --
--- Pacing (mirrors the upstream bf_covermenu → bf_image_loader flow):
---   • 1 s deferral BEFORE the first download — lets rapid page flips /
---     view changes cancel the batch before any HTTP traffic happens.
---     Without this, tapping through several pages in a row kicks off
---     N batches whose Trapper subprocesses then get dismissed by the
---     user's next tap, wasting bandwidth and leaving covers uncached.
---     Only meaningful when the caller is one of several fast-firing
---     triggers (e.g. search pagination).  For an unambiguous single
---     trigger like the manual ↻ sync, pass `opts.defer = false` to
---     skip the 1 s stall.
---   • 0.2 s gap between consecutive downloads — already provided inside
---     bf_image_loader's Batch:loadImages, nothing to do for it here.
+-- Defers the first download by 1 s by default so rapid page flips / view
+-- changes can cancel the batch before any HTTP traffic happens. Pass
+-- `opts.defer = false` when the trigger is unambiguous (e.g. manual ↻ sync).
 --
--- Dismissal recovery: `bf_image_loader` runs each HTTP fetch inside
--- Trapper:dismissableRunInSubprocess, so any UI event during a fetch
--- kills it and the URL stays un-cached.  We catch this by polling the
--- batch's `loading` flag; once it flips to false we diff the original
--- missing list against disk and, if anything's still not there, fire a
--- retry batch on just those URLs.  Bounded at 3 total passes to cap
--- the pathological "user never stops interacting" case.
---
--- opts (optional): { defer = boolean }
---   defer (default true) — when false, start downloads immediately.
+-- Dismissal recovery: bf_image_loader's Trapper subprocess is dismissable by
+-- any UI event, so URLs may stay un-cached after a fetch. We poll the batch's
+-- loading flag, diff against disk, and retry the still-missing URLs. Bounded
+-- at 3 total passes to cap the "user never stops interacting" case.
 function Covers.fetchMissing(urls, on_done, opts)
     local ok_cc, CC = pcall(require, "bf_covercache")
     if not ok_cc or not CC then return function() end end
@@ -711,32 +594,22 @@ end
 -- ===========================================================================
 
 local COLOR_COVER_BORDER = Blitbuffer.COLOR_BLACK
-local COVER_BORDER_SIZE  = 2  -- px; bumped from 1 for a slightly stronger outline
--- Match module_currently's palette so the progress bar looks identical to
--- the Home tab's Currently Reading card (module_currently.lua:47-49).
+local COVER_BORDER_SIZE  = 2
+-- Matches module_currently's palette so the progress bar looks identical to
+-- the Home tab's Currently Reading card.
 local COLOR_BAR_BG       = Blitbuffer.gray(0.15)  -- dark track
 local COLOR_BAR_FG       = Blitbuffer.gray(0.75)  -- light fill
 
--- Placeholder for a book with no cached cover — matches the official
--- BookFusion plugin's style (bf_listmenu.lua:199-225): a bordered box
--- containing a single centered "missing image" glyph, U+26F6 (SQUARE
--- FOUR CORNERS).  No background fill, no title initials.  The `title`
--- arg is kept on the signature for caller compatibility but ignored.
+-- Bordered box with a centered "missing image" glyph (U+26F6). `title` arg
+-- kept on the signature for caller compatibility but ignored — matches the
+-- official BookFusion plugin's placeholder style.
 local function _coverPlaceholder(title, w, h)  -- luacheck: no unused args
-    -- Inner size must account for the 1px border so the FrameContainer's
-    -- actual rendered outer size matches `w × h` exactly.  (FrameContainer
-    -- computes its size as content_size + 2*bordersize.)  Using `w × h` for
-    -- the CenterContainer's dimen would make the placeholder 2px wider and
-    -- 2px taller than a real cover, causing subtle misalignment.
+    -- FrameContainer's outer size = content + 2*bordersize. The inner
+    -- CenterContainer must subtract that or the placeholder will be 2 px
+    -- wider/taller than a real cover and misalign with neighbours.
     local bw = COVER_BORDER_SIZE
-    -- Glyph size tracks the placeholder's height.  Upstream's
-    -- _fontSize(20) at bf_listmenu.lua:142-146 is
-    -- `nominal × cell_h / 64`; we halve the nominal (10 instead of 20)
-    -- so the glyph takes about 15 % of the cell instead of 30 %.
-    -- Floor of 6 so very small cells still render something readable.
-    -- Font:getFace applies scaleBySize internally, so we pass the
-    -- already-cell-proportional value without any further
-    -- scaleBySize() wrapping.
+    -- Glyph size tracks placeholder height; floor of 6 keeps very small
+    -- cells readable. Font:getFace applies scaleBySize internally.
     local glyph_fs = math.max(6, math.floor(10 * h / 64))
     return FrameContainer:new{
         bordersize = bw, color = COLOR_COVER_BORDER,
@@ -752,15 +625,9 @@ local function _coverPlaceholder(title, w, h)  -- luacheck: no unused args
     }
 end
 
--- Compute a best-fit scale factor from the BB's native dims (bb_w × bb_h)
--- into the display box (max_w × max_h), preserving aspect.  Mirrors
--- bf_listmenu.getCachedCoverSize (bookfusion.koplugin/bf_listmenu.lua:35-46).
---
--- fit_w is how wide the image would be if we scaled it to fill max_h.
--- If that width still fits within max_w, we're height-constrained → scale
--- by height (max_h / bb_h).  Otherwise we're width-constrained → scale by
--- width (max_w / bb_w).  Earlier versions had a typo that returned the
--- width-based factor in both branches, which let portrait covers overflow
+-- Best-fit scale from native dims into a display box, preserving aspect.
+-- If the image fills max_h within max_w → height-constrained; otherwise
+-- width-constrained. Without the dual-branch check, portrait covers overflow
 -- their tile_h and bleed into the row below.
 local function _bestFitScale(bb_w, bb_h, max_w, max_h)
     local fit_w = math.floor(max_h * bb_w / bb_h + 0.5)
@@ -800,11 +667,9 @@ local function _coverImage(bb, bb_w, bb_h, box_w, box_h)
     local bw = COVER_BORDER_SIZE
 
     if uniform then
-        -- Scale-to-fill: ImageWidget with scale_factor = cover-fill grows
-        -- the BB past inner_w × inner_h, then paints only the centred
-        -- (inner_w × inner_h) region thanks to width/height + default
-        -- center_x/y_ratio = 0.5 (imagewidget.lua:347-370, paintTo uses
-        -- _offset_x/y to blit the cropped region).
+        -- Scale-to-fill: scale_factor grows the BB past inner_w × inner_h,
+        -- then width/height + ImageWidget's default center_x/y_ratio=0.5
+        -- crops the centred region.
         local scale = _coverFillScale(bb_w, bb_h, inner_w, inner_h)
         local ok, img = pcall(function()
             local w = ImageWidget:new{
@@ -856,20 +721,14 @@ local function _coverImage(bb, bb_w, bb_h, box_w, box_h)
     return frame, actual_w, actual_h
 end
 
--- Title label constrained to 2 rows.  TextBoxWidget has no native max_lines;
--- we size `height` to fit exactly 2 lines and let height_overflow_show_ellipsis
--- truncate a third line with "…".
+-- Title label constrained to N rows. TextBoxWidget has no max_lines, so we
+-- size `height` to fit N lines exactly and let height_overflow_show_ellipsis
+-- truncate the rest.
 --
--- Gotcha: `Font:getFace(name, size)` itself runs the size through
--- `Screen:scaleBySize` (font.lua:276) before handing it to FreeType.  If the
--- caller already pre-scaled the size (as we do — title_fs = scaleBySize(6))
--- the resulting `face.size` is *double*-scaled.  TextBoxWidget then computes
--- `line_height_px = round((1 + 0.3) * face.size)` (textboxwidget.lua:147), so
--- our height has to be derived from `face.size`, not the pre-scale `size` we
--- requested — otherwise on a high-DPI device `floor(height / line_height_px)`
--- falls to 1 and every title is truncated to a single line.  Computing
--- `line_h` from the built face (and adding a 1 px rounding margin) makes the
--- 2-row layout work regardless of the device's scale factor.
+-- Font:getFace internally runs the requested size through Screen:scaleBySize
+-- before handing it to FreeType, so face.size ends up double-scaled if the
+-- caller pre-scaled. Deriving line_h from face.size (not the requested size)
+-- keeps the N-row layout intact regardless of device scale factor.
 local function _titleLabel(title, w, font_size, lines)
     lines = lines or 2
     local face   = Font:getFace("cfont", font_size)
@@ -907,27 +766,17 @@ local function _progressBar(pct, w)
     }
 end
 
--- Round "XX %" badge overlaid on the cover's bottom edge — modelled
--- after module_recent.lua's "Percentage overlay on cover"
--- (module_recent.lua:113-144).  Half of the badge sits inside the cover,
--- the other half bleeds below — so the caller must build an OverlapGroup
--- sized (cov_w × (cov_h + badge_r)) that contains both the cover widget
--- and this badge to avoid clipping the lower half.
+-- Round "XX %" badge overlaid on the cover's bottom edge. Half sits inside
+-- the cover and half bleeds below, so the caller must build an OverlapGroup
+-- sized (cov_w × (cov_h + badge_r)) to avoid clipping the lower half.
 --
--- Sizing: the badge is sized to CONTAIN the rendered "100%" text plus
--- a few pixels of padding.  We probe TextWidget:getSize() using the
--- actual face we're about to render with, so the badge scales exactly
--- with the text — not with cover width (the original home-screen
--- formula `cw × 0.28` produces correctly-sized badges only for their
--- small ~100 px thumbnails; on BookFusion's 200+ px carousel covers
--- it explodes) and not with a made-up fixed multiplier (produces a
--- badge smaller than the text it needs to contain).
+-- Sizing probes TextWidget:getSize() on "100%" with the actual render face
+-- so the badge tracks text size, not cover width. Cover-proportional sizing
+-- explodes on the carousel's 200+ px covers.
 
--- Computes the badge's diameter + radius from text_scale.  Extracted so
--- _buildLanding's reserve calc can mirror it exactly without building
--- the full widget.  "100%" is the template: all percentages are ≤ 3
--- digits + "%", so sizing to 100% keeps the badge uniform across all
--- values.
+-- Diameter + radius from text_scale, extracted so _buildLanding's reserve
+-- calc can mirror it without building the full widget. Template is "100%"
+-- since all percentages are ≤3 digits + "%".
 local function _overlayBadgeDims(text_scale)
     local scale  = text_scale or 1.0
     local pct_fs = math.max(8, math.floor(Screen:scaleBySize(8) * scale))
@@ -974,24 +823,15 @@ local function _overlayBadge(pct, text_scale)
     return badge, badge_r, badge_d
 end
 
--- "Not downloaded" indicator — small rounded white rectangle with a
--- dark-grey border and a black download-arrow glyph, matching the
--- SimpleUI Library tab's pages/series badge style (sui_foldercovers.lua:
--- 1771-1804).  Inverse of the official plugin's "Downloaded" label: we
--- mark cloud-only books, not already-downloaded ones, so the visual
--- noise lives only on the books that would actually cost bandwidth to
--- open.  Sized to the glyph + tight padding so the badge can't end up
--- smaller than its contents.
---
--- Returns: badge_widget, width, height — caller uses w/h to offset the
--- badge into the cover's bottom-right corner via OverlapGroup.
+-- "Not downloaded" badge — rounded white rectangle with a download-arrow
+-- glyph. Inverse of the official plugin's "Downloaded" label: we mark
+-- cloud-only books so the visual noise lives only on books that would
+-- actually cost bandwidth to open. Returns badge_widget, width, height.
 local function _cloudBadge()
-    -- Custom SVG icon (icons/cloud-download.svg) rendered via
-    -- ImageWidget — the glyph-based approach (☁ / ▼) can't express a
-    -- cloud-with-down-arrow without the system font cooperating, which
-    -- most cfont builds don't.  alpha = true preserves the SVG's
-    -- transparent background so the badge's white fill shows through
-    -- wherever the icon doesn't paint.
+    -- Custom SVG (icons/cloud-download.svg) rendered via ImageWidget: the
+    -- glyph-based approach (☁ / ▼) can't express cloud-with-down-arrow on
+    -- most cfont builds. alpha=true preserves the SVG's transparent
+    -- background so the badge's white fill shows through.
     local icon_size = Screen:scaleBySize(20)
     local side      = icon_size
     local icon = ImageWidget:new{
@@ -1075,10 +915,9 @@ function BookTile:init()
 
     -- Overlay-badge mode: wrap the cover widget in an OverlapGroup that
     -- includes the bottom half of the badge bleeding below the cover,
-    -- positioned horizontally centred with half inside / half outside
-    -- (same geometry as module_recent.lua:113-144).  When active the
-    -- separate progress bar below is skipped — the two indicators would
-    -- be redundant.
+    -- Centred horizontally with half inside / half outside the cover's
+    -- bottom edge. When active, the separate progress bar below is skipped
+    -- (the two would be redundant).
     local use_overlay = o.show_progress and o.progress_style == "overlay"
     if use_overlay then
         local pct = tonumber(book.percentage) or 0
@@ -1185,11 +1024,9 @@ local BookFusionTab = InputContainer:extend{
     covers_fullscreen  = true,
     is_borderless      = true,
     disable_double_tap = true,
-    -- Signal to UIManager:setDirty that this widget contains cover art
-    -- (photographs with many greyscale levels).  Without this, the initial
-    -- "ui" refresh uses a bi-level pass and covers look washed out for up
-    -- to ~30 s until the next full refresh.  Same hint sui_homescreen sets
-    -- via `self.dithered = page_has_covers` (sui_homescreen.lua:2289).
+    -- Hint to UIManager:setDirty that this widget contains cover art. Without
+    -- it the initial "ui" refresh uses a bi-level pass and covers look washed
+    -- out for up to ~30 s until the next full refresh.
     dithered           = true,
 }
 
@@ -1214,18 +1051,16 @@ function BookFusionTab:init()
     -- subpages).  SUI's INJECT_NAMES matches our widget.name and
     -- patchUIManagerShow injects the navbar beneath it.
     self.title_bar = self:_buildTitleBar()
-    -- Tell sui_titlebar.applyToSub (sui_titlebar.lua:1133) to leave our
-    -- bespoke title bar alone — otherwise it would slot our left "search"
-    -- icon into the user's sub_menu position (typically the right side)
-    -- and push our right "sync" button off-screen via _hideOffset, since
-    -- show_close is false for non-Menu widgets like BookFusionTab.
+    -- Opt out of sui_titlebar.applyToSub so it leaves our bespoke title bar
+    -- alone — otherwise it would slot the search icon into the user's
+    -- sub_menu position (typically the right side) and push the sync button
+    -- off-screen.
     --
     -- Side effect: sui_titlebar.reapplyAll uses this same flag as its
-    -- "this widget needs restyling on size change" criterion. When the
-    -- user changes the title-bar size while the BookFusion tab is open,
-    -- reapplyAll will call restoreSub+applyToSub on us and visibly break
-    -- the layout — close and reopen the tab to recover. Accepted as a
-    -- minor UX wart in exchange for not monkey-patching sui_titlebar.
+    -- "needs restyling on size change" criterion. Changing the title-bar
+    -- size while the BookFusion tab is open will visibly break the layout
+    -- until the tab is closed and reopened. Accepted in exchange for not
+    -- monkey-patching sui_titlebar.
     self._titlebar_sub_patched = true
 
     -- Build the PERSISTENT outer tree once; subsequent rebuilds mutate the
@@ -1275,30 +1110,15 @@ end
 -- Content builders
 -- ---------------------------------------------------------------------------
 
--- Construct a fresh TitleBar for the current _view.  On the landing page the
--- left icon is "search" (v1: delegates to BF browser).  On subpages it's a
--- back chevron so tapping returns to the landing without having to use the
--- body's sub-header — which previously sat under the search icon's extended
--- tap zone and ate the user's back taps.
---
--- Styling knobs (button_padding, icon_size_ratio, title_top_padding) are
--- chosen to match Menu's title_bar_fm_style defaults (menu.lua:727-733) but
--- with button_padding bumped to 11 (the TitleBar default, not the fm-style 5)
--- so the icons have visible breathing room from the screen edges.
+-- Construct a fresh TitleBar for the current _view. Landing has a "search"
+-- left icon; subpages have a back chevron. Title stays "BookFusion"; the
+-- subtitle carries navigation context ("Plan to Read", "Search: <query>", …)
+-- and is nil on landing so the bar's slot reserved for the subtitle collapses.
 function BookFusionTab:_buildTitleBar()
     local on_landing = (self._view == "landing")
-    -- Title always reads "BookFusion" (app name — same pattern as the FM's
-    -- fixed "Library" title).  The subtitle carries the navigation
-    -- context: "Plan to Read" / "Favorites" / "Search: <query>", and is
-    -- empty on the landing view.  Keeping the app name fixed at the top
-    -- makes the tab feel consistent across drill-downs.
     local title = _("BookFusion")
     local subtitle, left_icon, left_cb
     if on_landing then
-        -- Landing has no navigation context to display, so leave the
-        -- subtitle unset (nil skips TitleBar's subtitle widget entirely —
-        -- titlebar.lua:207).  Net effect: landing gets a shorter title
-        -- bar than the subpage views, same as the FM when no path is set.
         subtitle  = nil
         left_icon = "appbar.search"
         left_cb   = function() self:_onLeftIcon() end
@@ -1307,8 +1127,8 @@ function BookFusionTab:_buildTitleBar()
         left_icon = "chevron.left"
         left_cb   = function() self:_exitSubpage() end
     elseif self._view == "search" then
-        -- Long queries: truncate so the subtitle stays single-line.  The
-        -- full query stays in self._search_query for the re-search flow.
+        -- Truncate long queries so the subtitle stays single-line; the full
+        -- query is preserved in self._search_query for the re-search flow.
         local q = self._search_query or ""
         if #q > 24 then q = q:sub(1, 23) .. "…" end
         subtitle  = string.format(_("Search: %s"), q)
@@ -1319,13 +1139,9 @@ function BookFusionTab:_buildTitleBar()
         left_icon = "chevron.left"
         left_cb   = function() self:_exitSubpage() end
     end
-    -- Honor the user's title-bar size setting (sui_titlebar SIZE_KEY: default
-    -- / small / large / xlarge). KOReader's TitleBar multiplies its 36 px
-    -- icon base by left_icon_size_ratio / right_icon_size_ratio, which gives
-    -- the same scaled icon width that sui_titlebar's _layoutParams computes
-    -- for the FM and sub-page bars — so BookFusion's icons rescale in lock-
-    -- step with the rest of SimpleUI. Lazy pcall require keeps us safe in
-    -- the unlikely event sui_titlebar fails to load.
+    -- Honor the user's title-bar size setting so BookFusion's icons rescale
+    -- in lockstep with the FM and sub-page bars. Lazy pcall in case
+    -- sui_titlebar fails to load.
     local icon_scale = 1.0
     do
         local ok, Titlebar = pcall(require, "sui_titlebar")
@@ -1337,21 +1153,11 @@ function BookFusionTab:_buildTitleBar()
         show_parent              = self,
         fullscreen               = true,
         title                    = title,
-        -- Match FileManager's explicit 6 px title_top_padding
-        -- (filemanager.lua:125) so the BookFusion title bar has the same
-        -- vertical footprint as the Library tab.  Without this the
-        -- auto-compute at titlebar.lua:182-200 baseline-aligns title with
-        -- icons, yielding a shorter bar that looks different from the FM.
+        -- Explicit padding matches FileManager's title bar exactly. Without
+        -- it, TitleBar's auto-compute baseline-aligns title with icons and
+        -- the BookFusion bar ends up shorter than the FM bar.
         title_top_padding        = Screen:scaleBySize(6),
-        -- Subtitle carries the navigation context (folder name / search
-        -- query).  `nil` on landing (no context to show, no subtitle
-        -- slot reserved → shorter bar); non-empty on drill-down views.
         subtitle                 = subtitle,
-        -- Match FileManager (filemanager.lua:129): 5 px button padding so
-        -- icons sit the same distance from the screen edge and the hit
-        -- rects are the same size as the Library tab's.  Earlier this was
-        -- bumped to 11 for visible breathing room, but now we're aligning
-        -- to the FM look exactly.
         button_padding           = Screen:scaleBySize(5),
         left_icon                = left_icon,
         left_icon_size_ratio     = icon_scale,
@@ -1362,23 +1168,16 @@ function BookFusionTab:_buildTitleBar()
         right_icon_tap_callback  = function() self:_onRightIcon() end,
         right_icon_hold_callback = false,
     }
-    -- Strip TitleBar's asymmetric tap-zone padding on both icon buttons so
-    -- their dimens become tight squares (icon_size × icon_size), matching
-    -- what sui_titlebar._resizeAndStrip does to the FileManager's buttons.
-    -- TitleBar defaults add `padding_right = 2*icon_size` (left button),
-    -- `padding_left = 2*icon_size` (right button), and `padding_bottom =
-    -- icon_size` on both (titlebar.lua:363-381), which extends the hitbox
-    -- inward and downward — visually it makes the icon rectangles larger
-    -- and creates a visible vertical separator line between the icons and
-    -- the title.  Zeroing these + :update() mirrors the Library tab look.
+    -- Strip TitleBar's asymmetric tap-zone padding so each button's dimen
+    -- becomes a tight icon-size square, matching what sui_titlebar's
+    -- _resizeAndStrip does to the FM bar. TitleBar:init seeds
+    -- padding_top from button_padding (5 px) and padding_right /
+    -- padding_left / padding_bottom from icon_size; leaving those defaults
+    -- pushes our icons 5 px lower than the FM's and bloats the hitbox.
     --
-    -- Edge inset: zero ALL paddings so each button's dimen hugs the icon
-    -- tightly (no edge-side fringe inside the hitbox), then push the
-    -- button 18 px inward from the screen edge via overlap_offset —
-    -- exactly how sui_titlebar places the FM buttons
-    -- (sui_titlebar.lua:335-336 via _buttonX with pad=18).  Net effect:
-    -- the hitbox rectangle sits 18 px from the edge, not at the edge
-    -- with 18 px of inner padding.
+    -- Buttons are then pushed 18 px inward from the screen edge via
+    -- overlap_offset (matching sui_titlebar's FM placement). Net effect:
+    -- the hitbox sits 18 px from the edge, not at the edge with inner pad.
     local edge_pad = Screen:scaleBySize(18)
     local sw       = Screen:getWidth()
     for _, btn in ipairs({ tb.left_button, tb.right_button }) do
@@ -1386,10 +1185,6 @@ function BookFusionTab:_buildTitleBar()
             btn.padding_left   = 0
             btn.padding_right  = 0
             btn.padding_bottom = 0
-            -- Also zero padding_top so the icon sits at y=0 inside its
-            -- hitbox, matching sui_titlebar._resizeAndStrip on the FM bar.
-            -- TitleBar:init seeds padding_top from button_padding (5 px),
-            -- which would push our icons 5 px lower than the FM's.
             btn.padding_top    = 0
             if btn.update then btn:update() end
         end
@@ -1595,22 +1390,15 @@ function BookFusionTab:_buildLanding(sw, content_h)
         cr_pager_h      = cr_pager_gap_above + cr_pager_line_h + cr_pager_gap_below
     end
 
-    -- Carousel sizing — *natural*, not stretched.  We want Folders to sit
-    -- right under its heading; any extra vertical space flows to the bottom
-    -- pad instead of inflating the covers.  Cap cover height at a 1.55
-    -- aspect ratio (typical book cover) AND at whatever the height budget
-    -- can spare, whichever is smaller.
+    -- Carousel sizing is natural (not stretched): cover height capped at a
+    -- 1.55 aspect ratio AND at whatever the height budget can spare.
+    -- Any extra vertical space flows to the bottom pad instead of inflating
+    -- the covers, so Folders sits right under its heading.
+    --
     -- CR→Folders separator: when the pager is shown, it IS the separator
-    -- (cr_pager_h already includes its own above/below gaps).  When
-    -- hidden, we use a small fixed gap rather than the full
-    -- between_sections — otherwise turning the pager off visually looks
-    -- identical to leaving it on (the empty space just replaces the
-    -- text), defeating the point of the toggle.  Single variable so
-    -- reserved accurately matches what we render below.
-    -- 15 px sits between the pre-pager layout's 23 px gap and the tight
-    -- 8 px we had for "collapsed" mode — a compromise so turning the
-    -- pager off still reads as a smaller layout without making the
-    -- Folders heading hug the carousel tiles.
+    -- (cr_pager_h includes its own above/below gaps). When hidden, use a
+    -- small fixed gap — full between_sections would look identical to
+    -- leaving the pager on (text replaced by equivalent empty space).
     local cr_pager_off_gap  = Screen:scaleBySize(15)
     local cr_to_folders_gap = show_pager and cr_pager_h or cr_pager_off_gap
     local reserved = top_pad
@@ -1753,15 +1541,12 @@ function BookFusionTab:_buildLanding(sw, content_h)
             },
         }
     end
-    -- Nav buttons — borderless, left-aligned label + chevron, no left pad
-    -- so the label sits flush with the rest of the page's content column.
+    -- Borderless, left-aligned label + chevron, no left pad so the label
+    -- sits flush with the page's content column.
     --
-    -- Square tap feedback: Button:init picks rounded corners whenever a
-    -- `background` is passed (button.lua:224), and its flash routine
-    -- re-rounds when either `radius == nil` OR `self.background` is
-    -- truthy (button.lua:402).  Native square-flash recipe: `radius = 0`
-    -- AND no `background` → init's else-branch keeps radius=0, flash's
-    -- else-branch uses `invert = true` → square invert.
+    -- Square tap feedback recipe: pass radius=0 AND no background. Button's
+    -- init / flash routines only re-round corners when a background is set
+    -- or radius is nil; this combination keeps the invert-flash square.
     local function _navButton(label, on_tap)
         return Button:new{
             text           = label .. " ›",
@@ -2049,12 +1834,9 @@ function BookFusionTab:_buildSubpage(sw, content_h)
         else
             empty_text = _("No books in this list.")
         end
-        -- Drop the TextBoxWidget straight into the grid VG (no LeftContainer
-        -- wrapper with h = tile_h).  LeftContainer vertically CENTRES its
-        -- child within its dimen (leftcontainer.lua:23), which pushed the
-        -- empty-state text to roughly the middle of the first tile row —
-        -- awkward during "Searching…".  TextBoxWidget sizes itself to its
-        -- text so it sits flush at the top of the grid area.
+        -- TextBoxWidget straight into the grid VG (no LeftContainer wrapper):
+        -- LeftContainer would vertically center its child to tile_h, pushing
+        -- "Searching…" to the middle of the first tile row.
         grid[#grid+1] = TextBoxWidget:new{
             text  = empty_text,
             face  = Font:getFace("cfont",
@@ -2148,33 +1930,27 @@ end
 -- ---------------------------------------------------------------------------
 
 function BookFusionTab:_rebuildAndRepaint()
-    -- Mutate both slots of our persistent VerticalGroup in place — keeps
-    -- sui_patches' navbar wrap intact (it references our FrameContainer via
-    -- _navbar_inner; we're only changing the FC's VG children).  Rebuilding
-    -- the title bar here is what swaps left icon (search ↔ back) on view
-    -- transitions.
+    -- Mutate both VG slots in place so sui_patches' navbar wrap (which holds
+    -- a reference to our FrameContainer via _navbar_inner) stays intact.
+    -- Rebuilding the title bar here also swaps the left icon (search ↔ back)
+    -- on view transitions.
     if self._body_vg then
         local new_tb = self:_buildTitleBar()
         self.title_bar    = new_tb
         self._body_vg[1]  = new_tb
         self._body_vg[2]  = self:_buildBodyContent()
-        -- VerticalGroup caches _size and _offsets on first getSize() call
-        -- (verticalgroup.lua:15-31).  Mutating slots in place leaves the
-        -- cached offsets pointing at the PREVIOUS children's positions,
-        -- so paintTo draws the new body at the old title bar's y — which
-        -- now that the title bar changes height between landing (no
-        -- subtitle) and subpages (with subtitle) produces a top overlap
-        -- and a bottom gap.  resetLayout() clears the cache so offsets
-        -- are recomputed from the fresh children on the next paint.
+        -- VerticalGroup caches sizes and child offsets on first getSize().
+        -- Without resetLayout(), in-place slot mutation leaves the cached
+        -- offsets pointing at the previous children — since the title bar
+        -- changes height between landing (no subtitle) and subpages (with
+        -- subtitle), paint draws the new body at the old title bar's y,
+        -- yielding a top overlap and a bottom gap.
         self._body_vg:resetLayout()
     end
-    -- Dithering hint for e-ink refreshes.  Without this, the first paint
-    -- after a cover lands on screen uses a bi-level refresh that crushes
-    -- photo tonality — covers look washed out / muted until KOReader
-    -- happens to schedule a full refresh 30+ s later.  UIManager checks
-    -- `widget.dithered` on setDirty (uimanager.lua:241) and routes the
-    -- repaint through a proper dithered mode when the flag is set.  Same
-    -- pattern sui_homescreen uses for its cover rows (sui_homescreen.lua:2289).
+    -- Dithering hint for e-ink refreshes — UIManager checks widget.dithered
+    -- on setDirty and routes the repaint through a dithered mode. Without
+    -- it the first paint after a cover lands uses a bi-level refresh that
+    -- crushes photo tonality until the next full refresh ~30 s later.
     self.dithered = true
     UIManager:setDirty(self, "ui", nil, true)
 end
@@ -2456,15 +2232,11 @@ function BookFusionTab:_refreshLists(force)
                 })
             end
             -- Prefetch covers for all three cached folders, Currently
-            -- Reading first, so the user's first stop (landing carousel)
-            -- warms before any drill-downs fetch from cache.  Same
-            -- behaviour no matter which view was active when ↻ was tapped.
-            -- _prefetchAllCovers also owns the sync popup's lifetime
-            -- from here on: it closes the popup exactly when the first
-            -- cover is about to become visible (or immediately if all
-            -- covers are already cached and nothing will actually
-            -- download).  Avoids the previous fixed 3 s delay that was
-            -- a guess rather than a synchronisation point.
+            -- Reading first so the landing carousel warms before any
+            -- drill-down. _prefetchAllCovers also owns the sync popup's
+            -- lifetime from here on, closing it when the first cover is
+            -- about to become visible (or immediately if everything is
+            -- already cached).
             self:_prefetchAllCovers()
         end
         local function step()
@@ -2618,20 +2390,15 @@ function BookFusionTab:onShow()
     -- background syncs would pop the KOReader Wi-Fi prompt every time they
     -- switch to the tab — noisy and surprising.
 
-    -- Unregister the `simpleui_menu_tap` touch zone that sui_patches
-    -- attached to this widget during `patchUIManagerShow`
-    -- (sui_patches.lua:1338-1346).  With it in place, any tap in the top
-    -- 1/8 of the screen fires `FileManagerMenu:onTapShowMenu` BEFORE
-    -- our title-bar icons' ges_events get a chance, because
-    -- `applyGesturePriorityHandleEvent` makes `InputContainer.onGesture`
-    -- (which walks `_ordered_touch_zones`) run before child propagation.
-    -- The Library tab doesn't hit this problem because FM's equivalent
-    -- menu-open zone lives on its `FileManagerMenu` child module, not
-    -- on FM itself, so icons fire first via child propagation.
-    -- Removing the zone on the BF tab makes dispatch fall back to the
-    -- Library-tab flow: child title-bar icons consume their taps
-    -- normally.  Users can still reach the KOReader main menu via the
-    -- swipe-down gesture (simpleui_menu_swipe is left registered).
+    -- Unregister sui_patches' simpleui_menu_tap touch zone on this widget.
+    -- The zone fires FileManagerMenu:onTapShowMenu for any tap in the top
+    -- 1/8 of the screen BEFORE child title-bar icons' ges_events get a
+    -- chance (InputContainer.onGesture walks _ordered_touch_zones before
+    -- child propagation). The Library tab is unaffected because its
+    -- equivalent zone lives on FileManagerMenu, not FM itself, so child
+    -- propagation hits first there. Removing the zone here lets the title
+    -- bar icons consume their taps; users still reach the main menu via
+    -- the swipe-down gesture (simpleui_menu_swipe stays registered).
     if self.unRegisterTouchZones then
         pcall(self.unRegisterTouchZones, self, { { id = "simpleui_menu_tap" } })
     end
@@ -2671,7 +2438,7 @@ function BookFusionTab:onClose()
 end
 
 -- ===========================================================================
--- 7. MODULE API  (called by sui_bottombar's navigate branch)
+-- 7. MODULE API  (entered from sui_quickactions' bookfusion descriptor)
 -- ===========================================================================
 
 function M.show(_on_qa_tap)

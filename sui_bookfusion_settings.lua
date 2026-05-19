@@ -1,13 +1,9 @@
 -- sui_bookfusion_settings.lua — BookFusion tab settings menu tree
 -- -----------------------------------------------------------------------------
--- Returns a single menu-item table that drops into SUI's existing
--- `menu_items.simpleui.sub_item_table` (see sui_menu.lua).  All settings are
--- read via `sui_bookfusion.Settings.*` accessors and written with
--- `SUISettings:saveSetting(KEY, v)` (sui_store) using the key constants the
--- accessors already know about — keeps BookFusion's settings inside SimpleUI's
--- own store, so they participate in preset export/import.  Changes repaint
--- the BookFusion tab in place if it's the active widget; otherwise they take
--- effect on the next open.
+-- Returns a menu-item table mounted under SimpleUI → Custom Tabs. Reads via
+-- sui_bookfusion.Settings.* accessors; writes via SUISettings:saveSetting so
+-- keys live in sui_store and participate in preset export/import. Changes
+-- repaint the BookFusion tab in place when it's the active widget.
 
 local _           = require("gettext")
 local Device      = require("device")
@@ -22,17 +18,15 @@ local M = {}
 -- Shared helpers
 -- ---------------------------------------------------------------------------
 
--- Pull the Settings table from sui_bookfusion via the module export.  This
--- module is loaded lazily by sui_menu.lua, well after sui_bookfusion has
--- been required during plugin boot, so `package.loaded` is always populated
--- by the time we need it.
+-- Lazy require: sui_menu loads this file well after sui_bookfusion has been
+-- pulled in during plugin boot, so package.loaded is always populated.
 local function BF()   return require("sui_bookfusion") end
 local function K(id)  return BF().Settings.KEYS[id]   end
 local function S()    return BF().Settings            end
 
 -- Save a setting and, if the BookFusion tab is currently on screen, rebuild
--- it in place so the change takes effect immediately.  When the tab isn't
--- open this is a no-op — the next open reads the fresh value.
+-- it in place so the change takes effect immediately. No-op when the tab
+-- isn't open — next open reads the fresh value.
 local function saveAndRepaint(key, value)
     SUISettings:saveSetting(key, value)
     local bf = BF()
@@ -42,8 +36,7 @@ local function saveAndRepaint(key, value)
     end
 end
 
--- Integer spinner with a live accessor for the current value.
--- opts = { text, key, accessor (fn → current int), min, max, default, info }
+-- opts = { text, key, accessor (fn → int), min, max, default, info }
 local function intSpinItem(opts)
     return {
         text_func = function()
@@ -70,7 +63,7 @@ local function intSpinItem(opts)
     }
 end
 
--- Percentage spinner for 0..1 float settings displayed as 60%..160%.
+-- Percentage spinner for 0..1 float settings displayed as integer %.
 -- opts = { text, key, accessor, min_pct, max_pct, step_pct, default_pct, info }
 local function pctSpinItem(opts)
     return {
@@ -99,7 +92,6 @@ local function pctSpinItem(opts)
     }
 end
 
--- Default-true checkbox bound to a raw settings key + live accessor.
 -- opts = { text, key, accessor (fn → bool) }
 local function toggleItem(opts)
     return {
@@ -116,10 +108,8 @@ end
 -- Menu tree
 -- ---------------------------------------------------------------------------
 
--- Title-scale spinner that's gated on a "show title" toggle — extracted
--- because both surfaces (carousel + folder grid) use the same shape.
--- The pctSpinItem helper can't express enabled_func, so we inline the
--- SpinWidget dance here.
+-- Title-scale spinner gated on a "show title" toggle. pctSpinItem doesn't
+-- express enabled_func, so we inline the SpinWidget construction here.
 local function titleScaleItem(opts)
     return {
         text_func = function()
@@ -153,9 +143,7 @@ function M.build()
     return {
         text = _("BookFusion"),
         sub_item_table = {
-            -- ============================================================
-            -- General — cross-cutting settings that apply to every surface.
-            -- ============================================================
+            -- General — cross-cutting settings.
             {
                 text = _("General"),
                 sub_item_table = {
@@ -171,10 +159,9 @@ function M.build()
                         min_pct = 60, max_pct = 160, step_pct = 10, default_pct = 100,
                         info = _("Scales section headings, folder buttons, page numbers, and empty-state messages.  Does not affect the title bar."),
                     },
-                    -- Download indicators — parent/child pair, no
-                    -- render path yet.  Child's checked_func returns
-                    -- false when the parent is off so the tick visibly
-                    -- tracks "will this show on screen?" — raw value is
+                    -- Parent/child pair. Child's checked_func returns false
+                    -- when the parent is off so the tick visibly tracks
+                    -- "will this show on screen?", while the raw value is
                     -- preserved so re-enabling restores the prior choice.
                     toggleItem{
                         text     = _("Show download indicator"),
@@ -189,19 +176,16 @@ function M.build()
                             return S().showDownloadIndicators() and S().showDownloadIndicatorsSearch()
                         end,
                         callback       = function()
+                            -- Bare write (not saveAndRepaint): the toggle
+                            -- only affects the search view, which is never
+                            -- on screen while the settings menu is open.
                             SUISettings:saveSetting(K("DL_IND_SEARCH"), not S().showDownloadIndicatorsSearch())
-                            -- No repaint needed: toggle doesn't affect
-                            -- any render path yet.  Swap to
-                            -- saveAndRepaint() once it does.
                         end,
                     },
                 },
             },
-            -- ============================================================
-            -- Carousel — landing page's Currently Reading row.
-            -- User picks cover size; column count is derived from it and
-            -- the available width (see _buildLanding).
-            -- ============================================================
+            -- Carousel — landing page's Currently Reading row. Column count
+            -- is derived from cover scale + available width (_buildLanding).
             {
                 text = _("Carousel"),
                 sub_item_table = {
@@ -229,11 +213,7 @@ function M.build()
                         key      = K("SHOW_CR_PROGRESS"),
                         accessor = function() return S().showCarouselProgress() end,
                     },
-                    -- Style picker — radio pair.  KOReader TouchMenu
-                    -- renders items with `radio = true` using a round
-                    -- tick, so the group visually reads as mutually
-                    -- exclusive.  Indent + enabled_func makes the pair
-                    -- clearly dependent on the on/off toggle above.
+                    -- Style picker — radio pair gated on the toggle above.
                     {
                         text           = _("Progress bar"),
                         radio          = true,
@@ -261,11 +241,8 @@ function M.build()
                     },
                 },
             },
-            -- ============================================================
-            -- Folders — Plan to Read, Favorites, Search grids.
-            -- User picks rows × cols; tile size is derived from screen
-            -- geometry (no cover-scale knob on this surface).
-            -- ============================================================
+            -- Folders — Plan to Read, Favorites, Search grids. Tile size is
+            -- derived from rows × cols + screen geometry.
             {
                 text = _("Folders"),
                 sub_item_table = {
