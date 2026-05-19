@@ -3,16 +3,18 @@
 -- Returns a single menu-item table that drops into SUI's existing
 -- `menu_items.simpleui.sub_item_table` (see sui_menu.lua).  All settings are
 -- read via `sui_bookfusion.Settings.*` accessors and written with
--- `G_reader_settings:saveSetting(KEY, v)` using the key constants the accessors
--- already know about — no second layer of state, no migration path to worry
--- about.  Changes repaint the BookFusion tab in place if it's the active
--- widget; otherwise they take effect on the next open.
+-- `SUISettings:saveSetting(KEY, v)` (sui_store) using the key constants the
+-- accessors already know about — keeps BookFusion's settings inside SimpleUI's
+-- own store, so they participate in preset export/import.  Changes repaint
+-- the BookFusion tab in place if it's the active widget; otherwise they take
+-- effect on the next open.
 
-local _          = require("gettext")
-local Device     = require("device")
-local Screen     = Device.screen
-local SpinWidget = require("ui/widget/spinwidget")
-local UIManager  = require("ui/uimanager")
+local _           = require("gettext")
+local Device      = require("device")
+local Screen      = Device.screen
+local SpinWidget  = require("ui/widget/spinwidget")
+local UIManager   = require("ui/uimanager")
+local SUISettings = require("sui_store")
 
 local M = {}
 
@@ -32,7 +34,7 @@ local function S()    return BF().Settings            end
 -- it in place so the change takes effect immediately.  When the tab isn't
 -- open this is a no-op — the next open reads the fresh value.
 local function saveAndRepaint(key, value)
-    G_reader_settings:saveSetting(key, value)
+    SUISettings:saveSetting(key, value)
     local bf = BF()
     local inst = bf._instance
     if inst and inst._rebuildAndRepaint then
@@ -187,7 +189,7 @@ function M.build()
                             return S().showDownloadIndicators() and S().showDownloadIndicatorsSearch()
                         end,
                         callback       = function()
-                            G_reader_settings:saveSetting(K("DL_IND_SEARCH"), not S().showDownloadIndicatorsSearch())
+                            SUISettings:saveSetting(K("DL_IND_SEARCH"), not S().showDownloadIndicatorsSearch())
                             -- No repaint needed: toggle doesn't affect
                             -- any render path yet.  Swap to
                             -- saveAndRepaint() once it does.

@@ -59,8 +59,9 @@ local Size            = require("ui/size")
 local logger          = require("logger")
 local _               = require("gettext")
 
-local UI     = require("sui_core")
-local Screen = Device.screen
+local UI          = require("sui_core")
+local SUISettings = require("sui_store")
+local Screen      = Device.screen
 
 -- Absolute path to this plugin's icons/ directory.  Needed because
 -- IconWidget's search paths (koreader/resources/icons/...) don't cover
@@ -144,7 +145,7 @@ local function _clamp(v, lo, hi)
 end
 
 local function _readNum(key, default, lo, hi)
-    local v = G_reader_settings:readSetting(key)
+    local v = SUISettings:readSetting(key)
     local n = tonumber(v)
     if not n then return default end
     return _clamp(n, lo, hi)
@@ -160,23 +161,23 @@ function Settings.textScaleCarousel()  return _readNum(SETK_TEXT_SCALE_CR,     1
 function Settings.textScaleFolder()    return _readNum(SETK_TEXT_SCALE_FOLDER, 1.0, 0.6, 1.6) end
 function Settings.labelScale()         return _readNum(SETK_LABEL_SCALE,   1.0, 0.6, 1.6) end
 -- Default-true visibility toggles.
-function Settings.showCarouselTitle()    return G_reader_settings:nilOrTrue(SETK_SHOW_CR_TITLE) end
-function Settings.showCarouselProgress() return G_reader_settings:nilOrTrue(SETK_SHOW_CR_PROGRESS) end
+function Settings.showCarouselTitle()    return SUISettings:nilOrTrue(SETK_SHOW_CR_TITLE) end
+function Settings.showCarouselProgress() return SUISettings:nilOrTrue(SETK_SHOW_CR_PROGRESS) end
 -- "bar" | "overlay"; unknown / unset values fall back to "bar".
 function Settings.progressStyleCarousel()
-    local v = G_reader_settings:readSetting(SETK_CR_PROGRESS_STYLE)
+    local v = SUISettings:readSetting(SETK_CR_PROGRESS_STYLE)
     return v == "overlay" and "overlay" or "bar"
 end
-function Settings.showCarouselPager()    return G_reader_settings:nilOrTrue(SETK_SHOW_CR_PAGER) end
-function Settings.showFolderTitle()      return G_reader_settings:nilOrTrue(SETK_SHOW_FOLDER_TITLE) end
+function Settings.showCarouselPager()    return SUISettings:nilOrTrue(SETK_SHOW_CR_PAGER) end
+function Settings.showFolderTitle()      return SUISettings:nilOrTrue(SETK_SHOW_FOLDER_TITLE) end
 function Settings.gridCols()       return math.floor(_readNum(SETK_GRID_COLS,        4,  1,   7)) end
 function Settings.gridRows()       return math.floor(_readNum(SETK_GRID_ROWS,        2,  1,   6)) end
 function Settings.searchMinFetch() return math.floor(_readNum(SETK_SEARCH_MIN_FETCH, 20, 8, 100)) end
 -- Default-true: absent key / nil / truthy → uniform ON; explicit false → OFF.
-function Settings.uniformCovers()         return G_reader_settings:nilOrTrue(SETK_UNIFORM_COVERS) end
+function Settings.uniformCovers()         return SUISettings:nilOrTrue(SETK_UNIFORM_COVERS) end
 -- Placeholder readers — render path will gate on these when the feature lands.
-function Settings.showDownloadIndicators()       return G_reader_settings:nilOrTrue(SETK_DL_IND_GLOBAL) end
-function Settings.showDownloadIndicatorsSearch() return G_reader_settings:nilOrTrue(SETK_DL_IND_SEARCH) end
+function Settings.showDownloadIndicators()       return SUISettings:nilOrTrue(SETK_DL_IND_GLOBAL) end
+function Settings.showDownloadIndicatorsSearch() return SUISettings:nilOrTrue(SETK_DL_IND_SEARCH) end
 
 -- Key exports so the settings-menu module can read/write via saveSetting
 -- without duplicating the "navbar_bookfusion_…" string constants.
@@ -1213,10 +1214,19 @@ function BookFusionTab:init()
     -- subpages).  SUI's INJECT_NAMES matches our widget.name and
     -- patchUIManagerShow injects the navbar beneath it.
     self.title_bar = self:_buildTitleBar()
-    -- Tell sui_titlebar.applyToInjected (sui_titlebar.lua:787) to leave our
-    -- bespoke title bar alone — otherwise its inj_right=false default would
-    -- zero the right button's dimen and strip our refresh affordance.
-    self._titlebar_inj_patched = true
+    -- Tell sui_titlebar.applyToSub (sui_titlebar.lua:1133) to leave our
+    -- bespoke title bar alone — otherwise it would slot our left "search"
+    -- icon into the user's sub_menu position (typically the right side)
+    -- and push our right "sync" button off-screen via _hideOffset, since
+    -- show_close is false for non-Menu widgets like BookFusionTab.
+    --
+    -- Side effect: sui_titlebar.reapplyAll uses this same flag as its
+    -- "this widget needs restyling on size change" criterion. When the
+    -- user changes the title-bar size while the BookFusion tab is open,
+    -- reapplyAll will call restoreSub+applyToSub on us and visibly break
+    -- the layout — close and reopen the tab to recover. Accepted as a
+    -- minor UX wart in exchange for not monkey-patching sui_titlebar.
+    self._titlebar_sub_patched = true
 
     -- Build the PERSISTENT outer tree once; subsequent rebuilds mutate the
     -- body slot inside `self._body_vg`, so sui_patches' navbar wrap (which
@@ -1309,6 +1319,20 @@ function BookFusionTab:_buildTitleBar()
         left_icon = "chevron.left"
         left_cb   = function() self:_exitSubpage() end
     end
+    -- Honor the user's title-bar size setting (sui_titlebar SIZE_KEY: default
+    -- / small / large / xlarge). KOReader's TitleBar multiplies its 36 px
+    -- icon base by left_icon_size_ratio / right_icon_size_ratio, which gives
+    -- the same scaled icon width that sui_titlebar's _layoutParams computes
+    -- for the FM and sub-page bars — so BookFusion's icons rescale in lock-
+    -- step with the rest of SimpleUI. Lazy pcall require keeps us safe in
+    -- the unlikely event sui_titlebar fails to load.
+    local icon_scale = 1.0
+    do
+        local ok, Titlebar = pcall(require, "sui_titlebar")
+        if ok and Titlebar and Titlebar.getSizeScale then
+            icon_scale = Titlebar.getSizeScale() or 1.0
+        end
+    end
     local tb = TitleBar:new{
         show_parent              = self,
         fullscreen               = true,
@@ -1330,11 +1354,11 @@ function BookFusionTab:_buildTitleBar()
         -- to the FM look exactly.
         button_padding           = Screen:scaleBySize(5),
         left_icon                = left_icon,
-        left_icon_size_ratio     = 1,
+        left_icon_size_ratio     = icon_scale,
         left_icon_tap_callback   = left_cb,
         left_icon_hold_callback  = false,
         right_icon               = "cre.render.reload",
-        right_icon_size_ratio    = 1,
+        right_icon_size_ratio    = icon_scale,
         right_icon_tap_callback  = function() self:_onRightIcon() end,
         right_icon_hold_callback = false,
     }
@@ -1362,6 +1386,11 @@ function BookFusionTab:_buildTitleBar()
             btn.padding_left   = 0
             btn.padding_right  = 0
             btn.padding_bottom = 0
+            -- Also zero padding_top so the icon sits at y=0 inside its
+            -- hitbox, matching sui_titlebar._resizeAndStrip on the FM bar.
+            -- TitleBar:init seeds padding_top from button_padding (5 px),
+            -- which would push our icons 5 px lower than the FM's.
+            btn.padding_top    = 0
             if btn.update then btn:update() end
         end
     end
@@ -1372,7 +1401,7 @@ function BookFusionTab:_buildTitleBar()
     if tb.right_button then
         local iw = tb.right_button.width
                 or (tb.right_button.image and tb.right_button.image.width)
-                or Screen:scaleBySize(36)
+                or math.floor(Screen:scaleBySize(36) * icon_scale)
         tb.right_button.overlap_align  = nil
         tb.right_button.overlap_offset = { sw - iw - edge_pad, 0 }
     end

@@ -1321,7 +1321,7 @@ function M.patchUIManagerShow(plugin)
             and not widget._navbar_skip_inject
             and widget ~= plugin.ui
             and widget.covers_fullscreen
-            -- title_bar is NOT required for BI-registered widgets: Titlebar.applyToInjected
+            -- title_bar is NOT required for BI-registered widgets: Titlebar.applyToSub
             -- already guards itself when title_bar is absent.
             and (widget.title_bar or _bi_desc ~= nil)
             and (widget._navbar_height_reduced
