@@ -4,8 +4,8 @@
 -- External dependencies
 local Device  = require("device")
 local Screen  = Device.screen
-local _       = require("gettext")
-local N_      = _.ngettext
+local _ = require("sui_i18n").translate
+local N_ = require("sui_i18n").ngettext
 local logger  = require("logger")
 
 local Blitbuffer      = require("ffi/blitbuffer")
@@ -24,10 +24,12 @@ local TextWidget      = require("ui/widget/textwidget")
 local TextBoxWidget   = require("ui/widget/textboxwidget")
 local VerticalGroup   = require("ui/widget/verticalgroup")
 local VerticalSpan    = require("ui/widget/verticalspan")
+local Size            = require("ui/size")
 
 -- Internal dependencies
 local Config       = require("sui_config")
 local UI           = require("sui_core")
+local SUISettings = require("sui_store")
 local PAD          = UI.PAD
 local LABEL_H      = UI.LABEL_H
 local CLR_TEXT_SUB = UI.CLR_TEXT_SUB
@@ -81,14 +83,22 @@ local _BASE_INLINEPCT_FS = Screen:scaleBySize(11)  -- pct label inside the bar (
 local BAR_STYLE_KEY = "currently_bar_style"
 
 local function getBarStyle(pfx)
-    return G_reader_settings:readSetting(pfx .. BAR_STYLE_KEY) or "with_pct"
+    return SUISettings:readSetting(pfx .. BAR_STYLE_KEY) or "with_pct"
 end
 
 -- Setting key for stats layout: "default" (one line per stat) or "compact" (single row with · separator + ETA)
 local STATS_STYLE_KEY = "currently_stats_style"
 
 local function getStatsStyle(pfx)
-    return G_reader_settings:readSetting(pfx .. STATS_STYLE_KEY) or "default"
+    return SUISettings:readSetting(pfx .. STATS_STYLE_KEY) or "default"
+end
+
+local COVER_GAP_KEY = "currently_cover_gap"
+
+local function getCoverGapPct(pfx)
+    local v = SUISettings:readSetting(pfx .. COVER_GAP_KEY)
+    local n = tonumber(v)
+    return n and math.max(0, math.min(300, math.floor(n))) or 100
 end
 
 -- Maximum title length in UTF-8 characters before truncation.
@@ -106,14 +116,15 @@ local _bstats_cache = {}
 -- Builds a progress bar with an inline percentage label: [▓▓▓░░░░] XX%
 -- Spacing below the bar is handled by gap_before() on the next element,
 -- consistent with how every other element in the layout works.
-local function buildProgressBarWithPct(w, pct, bar_h, scale, lbl_scale, face_inline)
+local function buildProgressBarWithPct(w, pct, bar_h, scale, lbl_scale, face_inline, fg_color)
     local PCT_W   = math.max(16, math.floor(_BASE_PCT_W       * scale * lbl_scale))
     local GAP     = math.max(2,  math.floor(_BASE_BAR_PCT_GAP * scale))
     local bar_w   = math.max(10, w - GAP - PCT_W)
     local fw      = math.max(0, math.floor(bar_w * math.min(pct, 1.0)))
-    local pct_str = string.format("%d%%", math.floor((pct or 0) * 100))
+    local pct_str = string.format("%.0f%%", (pct or 0) * 100)
     -- face_inline is pre-resolved by build(); fallback for direct calls.
     local _face   = face_inline or Font:getFace("smallinfofont", math.max(7, math.floor(_BASE_INLINEPCT_FS * scale * lbl_scale)))
+    local _fg     = fg_color or _CLR_DARK
 
     local bar
     if fw <= 0 then
@@ -130,11 +141,11 @@ local function buildProgressBarWithPct(w, pct, bar_h, scale, lbl_scale, face_inl
         align = "center",
         bar,
         HorizontalSpan:new{ width = GAP },
-        TextWidget:new{
+        UI.makeColoredText{
             text    = pct_str,
             face    = _face,
             bold    = true,
-            fgcolor = _CLR_DARK,
+            fgcolor = _fg,
             width   = PCT_W,
         },
     }
@@ -243,13 +254,13 @@ end
 
 -- Returns true if the element with the given key is visible (default on).
 local function _showElem(pfx, key)
-    return G_reader_settings:nilOrTrue(pfx .. "currently_show_" .. key)
+    return SUISettings:nilOrTrue(pfx .. "currently_show_" .. key)
 end
 
 -- Toggles the visibility of an element.
 local function _toggleElem(pfx, key)
-    local cur = G_reader_settings:nilOrTrue(pfx .. "currently_show_" .. key)
-    G_reader_settings:saveSetting(pfx .. "currently_show_" .. key, not cur)
+    local cur = SUISettings:nilOrTrue(pfx .. "currently_show_" .. key)
+    SUISettings:saveSetting(pfx .. "currently_show_" .. key, not cur)
 end
 
 
@@ -273,8 +284,9 @@ local _ELEM_LABELS = {
 
 -- Returns the user-saved element order, falling back to the default.
 -- Unknown keys are dropped; new keys are appended at the tail.
-local function _getElemOrder(pfx)
-    local saved = G_reader_settings:readSetting(pfx .. ELEM_ORDER_KEY)
+-- _resolveElemOrder accepts an already-read value (from ctx.cfg bundle or
+-- a direct G_reader_settings read) so the caller controls when the read happens.
+local function _resolveElemOrder(saved)
     if type(saved) ~= "table" or #saved == 0 then
         return _ELEM_DEFAULT_ORDER
     end
@@ -288,6 +300,10 @@ local function _getElemOrder(pfx)
     return result
 end
 
+local function _getElemOrder(pfx)
+    return _resolveElemOrder(SUISettings:readSetting(pfx .. ELEM_ORDER_KEY))
+end
+
 
 -- Module API
 local M = {}
@@ -297,6 +313,8 @@ M.name        = _("Currently Reading")
 M.label       = _("Currently Reading")
 M.enabled_key = "currently"
 M.default_on  = true
+M.has_covers  = true   -- activates e-ink dithering and cover poll
+M.is_book_mod = true   -- suppresses empty-state when active
 
 
 -- ---------------------------------------------------------------------------
@@ -354,10 +372,13 @@ local function _computeContentH(params)
         elems[#elems+1] = { pct_gap, pct_line_h }
     end
 
-    -- Stats: when bstats is nil (getHeight conservative path) assume all
-    -- active stats have data.  When bstats is real (build path) check actuals.
+    -- Stats: when conservative=true (getHeight path) assume all active stats
+    -- have data so that height is never under-allocated.
+    -- When conservative=false (build path, bstats is real) check actual values.
+    local conservative = params.conservative
     local function statsHasData(key)
-        if bstats == nil then return show[key] end
+        if conservative then return show[key] end
+        if not bstats then return false end
         if key == "days"   then return show.days   and bstats.days and bstats.days > 0 end
         if key == "time"   then return show.time   and bstats.total_secs and bstats.total_secs > 0 end
         if key == "remain" then
@@ -386,13 +407,24 @@ local function _computeContentH(params)
         h = h + e[2]                     -- line height
     end
 
-    return math.max(D.COVER_H, h)
+    local content_h = math.max(D.COVER_H, h)
+    if SUISettings:isTrue(params.pfx .. "currently_show_frame") or SUISettings:isTrue(params.pfx .. "currently_solid_bg") then
+        content_h = content_h + PAD * 2
+    end
+    return content_h
 end
 
 
 -- Clears the stats cache (called from main.lua:onCloseDocument before rebuild).
 function M.invalidateCache()
     _bstats_cache = {}
+end
+
+-- Exposed for pre-computation in _buildCtx (sui_homescreen.lua).
+-- Mirrors module_coverdeck.fetchBookStatsForCtx.
+-- Returns the stats table or nil; does NOT set ctx.db_conn_fatal (no ctx here).
+function M.fetchBookStatsForCtx(md5, db_conn)
+    return fetchBookStats(md5, db_conn, nil)
 end
 
 
@@ -405,13 +437,31 @@ function M.build(w, ctx)
     local SH = getSH()
     if not SH then return nil end
 
-    local scale       = Config.getModuleScale("currently", ctx.pfx)
-    local thumb_scale = Config.getThumbScale("currently", ctx.pfx)
-    local lbl_scale   = Config.getItemLabelScale("currently", ctx.pfx)
+    -- Use pre-read settings bundle from ctx when available (normal HS path).
+    -- Falls back to direct reads only when called outside the homescreen.
+    local c = ctx.cfg and ctx.cfg.currently
+    local pfx         = ctx.pfx
+    local scale       = c and c.scale       or Config.getModuleScale("currently", pfx)
+    local thumb_scale = c and c.thumb_scale or Config.getThumbScale("currently", pfx)
+    local lbl_scale   = c and c.lbl_scale   or Config.getItemLabelScale("currently", pfx)
+    local bar_style   = c and c.bar_style   or getBarStyle(pfx)
+    local stats_style = c and c.stats_style or getStatsStyle(pfx)
+    local show        = c and c.show or {
+        title    = _showElem(pfx, "title"),
+        author   = _showElem(pfx, "author"),
+        progress = _showElem(pfx, "progress"),
+        percent  = _showElem(pfx, "percent"),
+        days     = _showElem(pfx, "book_days"),
+        time     = _showElem(pfx, "book_time"),
+        remain   = _showElem(pfx, "book_remaining"),
+    }
+    -- elem_order: use cached raw value from bundle; resolve lazily.
+    local elem_order  = _resolveElemOrder(c and c.elem_order or SUISettings:readSetting(pfx .. ELEM_ORDER_KEY))
+
     local D           = SH.getDims(scale, thumb_scale)
 
     -- Scale gaps (layout scale only).
-    local cover_gap      = math.max(1, math.floor(_BASE_COVER_GAP      * scale))
+    local cover_gap      = math.max(0, math.floor(_BASE_COVER_GAP      * scale * (getCoverGapPct(pfx) / 100)))
     local title_gap      = math.max(1, math.floor(_BASE_TITLE_GAP      * scale))
     local author_gap     = math.max(1, math.floor(_BASE_AUTHOR_GAP     * scale))
     local bar_gap_before = math.max(1, math.floor(_BASE_BAR_GAP_BEFORE * scale))
@@ -431,24 +481,12 @@ function M.build(w, ctx)
     local face_pct    = Font:getFace("smallinfofont", pct_fs)
     local face_s      = Font:getFace("smallinfofont", stats_fs)
 
-    -- Read all visibility flags up-front to avoid repeated settings lookups.
-    local pfx = ctx.pfx
-    local show = {
-        title    = _showElem(pfx, "title"),
-        author   = _showElem(pfx, "author"),
-        progress = _showElem(pfx, "progress"),
-        percent  = _showElem(pfx, "percent"),
-        days     = _showElem(pfx, "book_days"),
-        time     = _showElem(pfx, "book_time"),
-        remain   = _showElem(pfx, "book_remaining"),
-    }
-
     -- Use prefetched book data. After onCloseDocument, _cached_books_state is
     -- cleared and prefetchBooks() re-reads the sidecar, so this is always fresh.
     local prefetched_entry = ctx.prefetched and ctx.prefetched[ctx.current_fp]
     local bd    = SH.getBookData(ctx.current_fp, prefetched_entry)
     local cover = SH.getBookCover(ctx.current_fp, D.COVER_W, D.COVER_H, nil, 0.10)
-                  or SH.coverPlaceholder(bd.title, D.COVER_W, D.COVER_H)
+                  or SH.coverPlaceholder(bd.title, bd.authors, D.COVER_W, D.COVER_H)
 
     -- Text column width: full width minus both PADs, cover, and cover gap.
     local tw = w - PAD - D.COVER_W - cover_gap - PAD
@@ -459,18 +497,37 @@ function M.build(w, ctx)
     local bstats
     if show.days or show.time or show.remain then
         local book_md5 = prefetched_entry and prefetched_entry.partial_md5_checksum
-        bstats = fetchBookStats(book_md5, ctx.db_conn, ctx)
+        -- Fix 2: log when md5 is absent so the cause is visible in crash.log.
+        if not book_md5 then
+            logger.dbg("simpleui: module_currently: no md5 for "
+                       .. tostring(ctx.current_fp)
+                       .. " — stats will not be fetched this render")
+        end
+        -- Fast path: use stats pre-computed by _buildCtx() (zero extra DB query).
+        -- Falls back to a live query when _buildCtx didn't pre-compute them
+        -- (e.g. direct call outside the homescreen, or ctx.currently_book_stats absent).
+        local pre = ctx.currently_book_stats
+        if pre and pre.fp == ctx.current_fp then
+            bstats = pre.stats
+        else
+            bstats = fetchBookStats(book_md5, ctx.db_conn, ctx)
+        end
     end
 
-    local bar_style   = getBarStyle(pfx)
-    local stats_style = getStatsStyle(pfx)
+    -- Colour used for placeholder stats text (dimmer than the normal sub-text).
+    local CLR_PLACEHOLDER = Blitbuffer.gray(0.55)
+
+    -- Theme: when fg is set use it for all text; otherwise fall back to module defaults.
+    local ok_ss, SUIStyle  = pcall(require, "sui_style")
+    local _theme_fg        = ok_ss and SUIStyle and SUIStyle.getThemeColor("fg")
+    local _theme_secondary = ok_ss and SUIStyle and SUIStyle.getThemeColor("text_secondary")
+    local _CLR_DARK_EFF    = _theme_fg or _CLR_DARK
+    local CLR_TEXT_SUB_EFF = _theme_secondary or _theme_fg or CLR_TEXT_SUB
+    local CLR_PH_EFF       = _theme_secondary or _theme_fg or CLR_PLACEHOLDER
 
     -- Pre-resolve the inline-pct font face once for buildProgressBarWithPct.
     local face_inlinepct = Font:getFace("smallinfofont",
         math.max(7, math.floor(_BASE_INLINEPCT_FS * scale * lbl_scale)))
-
-    -- Capture element order once; reused by both the main loop and compact inner loop.
-    local elem_order = _getElemOrder(pfx)
 
     -- Flag to ensure the compact stats row is rendered only once,
     -- at the position of the first visible stats element in the Arrange order.
@@ -492,21 +549,32 @@ function M.build(w, ctx)
     for _i, elem in ipairs(elem_order) do
         if elem == "title" and show.title then
             gap_before(title_gap)
-            meta[#meta+1] = TextBoxWidget:new{
+
+            local title_args = {
                 text      = truncateTitle(bd.title) or "?",
                 face      = face_title,
                 bold      = true,
                 width     = tw,
                 max_lines = 2,
+                fgcolor   = _CLR_DARK_EFF,
             }
+
+            local title_w
+            if ctx.has_wallpaper then
+                title_w = UI.makeAlphaTextBox(title_args)
+            else
+                title_w = TextBoxWidget:new(title_args)
+            end
+
+            meta[#meta+1] = title_w
             meta_has_content = true
 
         elseif elem == "author" and show.author and bd.authors and bd.authors ~= "" then
             gap_before(author_gap)
-            meta[#meta+1] = TextWidget:new{
+            meta[#meta+1] = UI.makeColoredText{
                 text            = bd.authors,
                 face            = face_author,
-                fgcolor         = CLR_TEXT_SUB,
+                fgcolor         = CLR_TEXT_SUB_EFF,
                 width           = tw,
                 max_width       = tw,
                 truncation_char = "â¦",  -- "…" UTF-8
@@ -516,7 +584,7 @@ function M.build(w, ctx)
         elseif elem == "progress" and show.progress then
             gap_before(bar_gap_before)
             if bar_style == "with_pct" then
-                meta[#meta+1] = buildProgressBarWithPct(tw, bd.percent, bar_h, scale, lbl_scale, face_inlinepct)
+                meta[#meta+1] = buildProgressBarWithPct(tw, bd.percent, bar_h, scale, lbl_scale, face_inlinepct, _CLR_DARK_EFF)
             else
                 meta[#meta+1] = SH.progressBar(tw, bd.percent, bar_h)
             end
@@ -525,53 +593,80 @@ function M.build(w, ctx)
 
         elseif elem == "percent" and show.percent and bar_style ~= "with_pct" then
             gap_before(pct_gap)
-            meta[#meta+1] = TextWidget:new{
-                text    = string.format(_("%d%% Read"), math.floor((bd.percent or 0) * 100)),
+            meta[#meta+1] = UI.makeColoredText{
+                text    = string.format(_("%d%% Read"), math.floor((bd.percent or 0) * 100 + 0.5)),
                 face    = face_pct,
                 bold    = true,
-                fgcolor = _CLR_DARK,
+                fgcolor = _CLR_DARK_EFF,
                 width   = tw,
             }
             meta_has_content = true
 
-        elseif elem == "book_days" and show.days and bstats and bstats.days > 0
-               and stats_style == "default" then
+        elseif elem == "book_days" and show.days and stats_style == "default" then
+            -- Fix 1: show a placeholder when stats are not yet available (no DB,
+            -- no md5, or zero days recorded) so the item is always visible once
+            -- activated, giving the user clear feedback that it exists.
+            local has_data = bstats and bstats.days and bstats.days > 0
             gap_before(pct_gap)
-            local days_label = string.format(N_("%d day of reading", "%d days of reading", bstats.days), bstats.days)
-            meta[#meta+1] = TextWidget:new{
+            local days_label = has_data
+                and string.format(N_("%d day of reading", "%d days of reading", bstats.days), bstats.days)
+                or  string.format(N_("%d day of reading", "%d days of reading", 0), 0)
+            meta[#meta+1] = UI.makeColoredText{
                 text    = days_label,
                 face    = face_s,
-                fgcolor = CLR_TEXT_SUB,
+                fgcolor = has_data and CLR_TEXT_SUB_EFF or CLR_PH_EFF,
                 width   = tw,
             }
             meta_has_content = true
 
-        elseif elem == "book_time" and show.time and bstats and bstats.total_secs > 0
-               and stats_style == "default" then
+        elseif elem == "book_time" and show.time and stats_style == "default" then
+            -- Fix 1: placeholder when total time is not yet recorded.
+            local has_data = bstats and bstats.total_secs and bstats.total_secs > 0
             gap_before(pct_gap)
-            meta[#meta+1] = TextWidget:new{
-                text    = string.format(_("%s read"), fmtTime(bstats.total_secs)),
+            meta[#meta+1] = UI.makeColoredText{
+                text    = has_data
+                          and string.format(_("%s read"), fmtTime(bstats.total_secs))
+                          or  string.format(_("%s read"), "—"),
                 face    = face_s,
-                fgcolor = CLR_TEXT_SUB,
+                fgcolor = has_data and CLR_TEXT_SUB_EFF or CLR_PH_EFF,
                 width   = tw,
             }
             meta_has_content = true
 
-        elseif elem == "book_remaining" and show.remain
-               and stats_style == "default" then
+        elseif elem == "book_remaining" and show.remain and stats_style == "default" then
+            -- Fix 4: explicit, symmetric guard mirroring book_days / book_time.
             -- Prefer the capped avg_time from fetchBookStats to avoid over-estimating
             -- remaining time when pages had long idle pauses.
-            local avg_t = (bstats and bstats.avg_time and bstats.avg_time > 0)
-                          and bstats.avg_time or bd.avg_time
-            if avg_t and avg_t > 0 and bd.pages and bd.pages > 0 then
-                local pages_left = bd.pages * (1 - (bd.percent or 0))
+            local avg_t
+            if bstats and bstats.avg_time and bstats.avg_time > 0 then
+                avg_t = bstats.avg_time
+            elseif bd.avg_time and bd.avg_time > 0 then
+                avg_t = bd.avg_time
+            end
+            -- Fix 1: placeholder when there is no timing data yet.
+            -- Exception: do not show placeholder when book is 100% read
+            -- (secs_left would be 0 — "— remaining" would be confusing).
+            local pct_done = bd.percent or 0
+            if not avg_t or not bd.pages or bd.pages <= 0 then
+                if pct_done < 1.0 then
+                    gap_before(pct_gap)
+                    meta[#meta+1] = UI.makeColoredText{
+                        text    = string.format(_("%s remaining"), "—"),
+                        face    = face_s,
+                        fgcolor = CLR_PH_EFF,
+                        width   = tw,
+                    }
+                    meta_has_content = true
+                end
+            else
+                local pages_left = bd.pages * (1 - pct_done)
                 local secs_left  = math.floor(avg_t * pages_left)
                 if secs_left > 0 then
                     gap_before(pct_gap)
-                    meta[#meta+1] = TextWidget:new{
+                    meta[#meta+1] = UI.makeColoredText{
                         text    = string.format(_("%s remaining"), fmtTime(secs_left)),
                         face    = face_s,
-                        fgcolor = CLR_TEXT_SUB,
+                        fgcolor = CLR_TEXT_SUB_EFF,
                         width   = tw,
                     }
                     meta_has_content = true
@@ -600,11 +695,20 @@ function M.build(w, ctx)
                 local parts = {}
                 for _i, e in ipairs(elem_order) do
                     if e == "book_time" and show.time and bstats and bstats.total_secs > 0 then
-                        parts[#parts+1] = string.format(_("%s read"), fmtTime(bstats.total_secs))
+                        parts[#parts+1] = { text = string.format(_("%s read"), fmtTime(bstats.total_secs)), placeholder = false }
                     elseif e == "book_remaining" and show.remain and secs_left then
-                        parts[#parts+1] = string.format(_("%s left"), fmtTime(secs_left))
+                        parts[#parts+1] = { text = string.format(_("%s left"), fmtTime(secs_left)), placeholder = false }
                     elseif e == "book_days" and show.days and bstats and bstats.days > 0 then
-                        parts[#parts+1] = string.format(N_("%d day of reading", "%d days of reading", bstats.days), bstats.days)
+                        parts[#parts+1] = { text = string.format(N_("%d day of reading", "%d days of reading", bstats.days), bstats.days), placeholder = false }
+                    end
+                end
+
+                -- Fix 1: when all visible stats items are active but have no data yet,
+                -- show at least one placeholder so the row is always visible.
+                if #parts == 0 then
+                    local any_active = (show.days or show.time or show.remain)
+                    if any_active then
+                        parts[#parts+1] = { text = string.format(_("%s read"), "—"), placeholder = true }
                     end
                 end
 
@@ -613,16 +717,16 @@ function M.build(w, ctx)
                     local stats_row = HorizontalGroup:new{ align = "center" }
                     for i, part in ipairs(parts) do
                         if i > 1 then
-                            stats_row[#stats_row+1] = TextWidget:new{
+                            stats_row[#stats_row+1] = UI.makeColoredText{
                                 text    = " · ",
                                 face    = face_s,
-                                fgcolor = CLR_TEXT_SUB,
+                                fgcolor = CLR_TEXT_SUB_EFF,
                             }
                         end
-                        stats_row[#stats_row+1] = TextWidget:new{
-                            text    = part,
+                        stats_row[#stats_row+1] = UI.makeColoredText{
+                            text    = part.text,
                             face    = face_s,
-                            fgcolor = CLR_TEXT_SUB,
+                            fgcolor = part.placeholder and CLR_PH_EFF or CLR_TEXT_SUB_EFF,
                         }
                     end
                     meta[#meta+1] = stats_row
@@ -638,16 +742,34 @@ function M.build(w, ctx)
     local meta_h = meta:getSize().h
     local content_h = math.max(D.COVER_H, meta_h)
 
+    local show_frame = SUISettings:isTrue(pfx .. "currently_show_frame")
+    local solid_bg   = SUISettings:isTrue(pfx .. "currently_solid_bg")
+    local has_box    = show_frame or solid_bg
+    local border_sz  = show_frame and 1 or 0
+    local radius     = has_box and math.floor(Screen:scaleBySize(12) * scale) or 0
+    local border_color = Blitbuffer.gray(0.72)
+    if ok_ss and SUIStyle then
+        border_color = SUIStyle.getThemeColor("separator") or border_color
+    end
+    local bg_color = nil
+    if solid_bg then
+        bg_color = (ok_ss and SUIStyle and SUIStyle.getThemeColor("bg")) or Blitbuffer.COLOR_WHITE
+    end
+
+    local full_h = content_h
+    if has_box then full_h = full_h + PAD * 2 end
+
     -- Layout: cover on left, text column on right.
     -- The cover is wrapped in a CenterContainer sized to content_h so it
     -- stays vertically centred when the text column is taller than the cover.
-    local cover_centered = CenterContainer:new{
-        dimen = Geom:new{ w = D.COVER_W + cover_gap, h = content_h },
-        FrameContainer:new{
+    local cover_frame = FrameContainer:new{
             bordersize    = 0, padding = 0,
             padding_right = cover_gap,
             cover,
-        },
+        }
+    local cover_centered = CenterContainer:new{
+        dimen = Geom:new{ w = D.COVER_W + cover_gap, h = content_h },
+        cover_frame,
     }
 
     local meta_centered = CenterContainer:new{
@@ -661,14 +783,19 @@ function M.build(w, ctx)
         meta_centered,
     }
     local tappable = InputContainer:new{
-        dimen    = Geom:new{ w = w, h = content_h },
+        dimen    = Geom:new{ w = w, h = full_h },
         _fp      = ctx.current_fp,
         _open_fn = ctx.open_fn,
         [1] = FrameContainer:new{
-            bordersize    = 0,
+            bordersize    = border_sz,
+            radius        = radius,
+            color         = border_color,
+            background    = bg_color,
             padding       = 0,
             padding_left  = PAD,
             padding_right = PAD,
+            padding_top   = has_box and PAD or 0,
+            padding_bottom= has_box and PAD or 0,
             row,
         },
     }
@@ -680,6 +807,10 @@ function M.build(w, ctx)
             },
         },
     }
+    tappable._cover_slots = {
+        { container = cover_frame, idx = 1, fp = ctx.current_fp,
+          w = D.COVER_W, h = D.COVER_H, align = nil, stretch = 0.10 },
+    }
     function tappable:onTapBook()
         if self._open_fn then self._open_fn(self._fp) end
         return true
@@ -690,22 +821,44 @@ function M.build(w, ctx)
     if ctx.kb_currently_focused then
         local bw = Screen:scaleBySize(3)
         local tw = w
-        local th = content_h
+        local th = full_h
         return OverlapGroup:new{
             dimen = Geom:new{ w = tw, h = th },
             tappable,
-            LineWidget:new{ dimen = Geom:new{ w = tw, h = bw },    background = Blitbuffer.COLOR_BLACK },
-            LineWidget:new{ dimen = Geom:new{ w = tw, h = bw },    background = Blitbuffer.COLOR_BLACK, overlap_offset = {0, th - bw} },
-            LineWidget:new{ dimen = Geom:new{ w = bw, h = th },    background = Blitbuffer.COLOR_BLACK },
-            LineWidget:new{ dimen = Geom:new{ w = bw, h = th },    background = Blitbuffer.COLOR_BLACK, overlap_offset = {tw - bw, 0} },
+            LineWidget:new{ dimen = Geom:new{ w = tw, h = bw },    background = _CLR_DARK_EFF },
+            LineWidget:new{ dimen = Geom:new{ w = tw, h = bw },    background = _CLR_DARK_EFF, overlap_offset = {0, th - bw} },
+            LineWidget:new{ dimen = Geom:new{ w = bw, h = th },    background = _CLR_DARK_EFF },
+            LineWidget:new{ dimen = Geom:new{ w = bw, h = th },    background = _CLR_DARK_EFF, overlap_offset = {tw - bw, 0} },
         }
     end
 
     return tappable
 end
 
+-- updateCovers(widget, ctx) — called by the homescreen cover poll instead of
+-- a full build(). Swaps only the cover image(s) inside the existing widget
+-- tree, leaving all text, layout, and gesture handlers untouched.
+-- Returns true if all covers are now resolved, false if some are still missing.
+function M.updateCovers(widget, _ctx)
+    -- widget is either tappable (normal) or OverlapGroup{tappable,...} (kb focus)
+    local tappable = (widget._cover_slots) and widget
+                     or (widget[1] and widget[1]._cover_slots and widget[1])
+    if not tappable or not tappable._cover_slots then return true end
 
--- Returns the total pixel height of the module including the section label.
+    local SH = getSH()
+    if not SH then return true end
+
+    local all_done = true
+    for _, slot in ipairs(tappable._cover_slots) do
+        local new_cover = SH.getBookCover(slot.fp, slot.w, slot.h, slot.align, slot.stretch)
+        if new_cover then
+            slot.container[slot.idx] = new_cover
+        elseif not Config.isCoverMissing(slot.fp) then
+            all_done = false
+        end
+    end
+    return all_done
+end-- Returns the total pixel height of the module including the section label.
 -- Measures real font line heights via Font:getFace() so the estimate matches
 -- what build() actually renders.  This prevents the homescreen from
 -- under-allocating space and causing overlap with the module below.
@@ -770,7 +923,11 @@ function M.getHeight(_ctx)
     if show.percent and bar_style ~= "with_pct" then
         elems[#elems+1] = { pct_gap, pct_lh }
     end
-    -- Stats: conservative — assume all active stats have data.
+    -- Stats: conservative — always reserve height for every active stats item
+    -- (Fix 3: placeholder rows are rendered when data is absent, so height is
+    -- always consumed; under-allocating here would cause overlap below the module).
+    -- Exception: book_remaining is suppressed only when the book is 100% done,
+    -- but getHeight has no percent data, so we keep the conservative assumption.
     local n_stats = (show.days and 1 or 0) + (show.time and 1 or 0) + (show.remain and 1 or 0)
     if n_stats > 0 then
         local lines = stats_style == "compact" and 1 or n_stats
@@ -785,7 +942,11 @@ function M.getHeight(_ctx)
         text_h = text_h + e[2]
     end
 
-    return Config.getScaledLabelH() + math.max(D.COVER_H, text_h)
+    local content_h = math.max(D.COVER_H, text_h)
+    if SUISettings:isTrue(pfx .. "currently_show_frame") or SUISettings:isTrue(pfx .. "currently_solid_bg") then
+        content_h = content_h + PAD * 2
+    end
+    return Config.getScaledLabelH() + content_h
 end
 
 
@@ -809,7 +970,6 @@ local function _makeThumbScaleItem(ctx_menu)
     local _lc = ctx_menu._
     return Config.makeScaleItem({
         text_func = function() return _lc("Cover size") end,
-        separator = true,
         title     = _lc("Cover size"),
         info      = _lc("Scale for the cover thumbnail only.\n100% is the default size."),
         get       = function() return Config.getThumbScalePct("currently", pfx) end,
@@ -831,6 +991,29 @@ local function _makeTextScaleItem(ctx_menu)
     })
 end
 
+
+local function _makeCoverGapItem(ctx_menu)
+    local pfx = ctx_menu.pfx
+    local _lc = ctx_menu._
+    return Config.makeScaleItem({
+        text_func = function()
+            local pct = getCoverGapPct(pfx)
+            return pct == 100
+                and _lc("Cover Spacing")
+                or  string.format("%s (%d%%)", _lc("Cover Spacing"), pct)
+        end,
+        separator = true,
+        title     = _lc("Cover Spacing"),
+        info      = _lc("Horizontal space between the cover and the text.\n100% is the default spacing."),
+        get       = function() return getCoverGapPct(pfx) end,
+        set       = function(v) SUISettings:saveSetting(pfx .. COVER_GAP_KEY, v) end,
+        refresh   = ctx_menu.refresh,
+        value_min = 0,
+        value_max = 300,
+        value_step = 10,
+        default_value = 100,
+    })
+end
 
 -- Returns the settings menu items for this module.
 function M.getMenuItems(ctx_menu)
@@ -855,7 +1038,8 @@ function M.getMenuItems(ctx_menu)
     local SortWidget  = ctx_menu.SortWidget
 
     local thumb = _makeThumbScaleItem(ctx_menu)
-    thumb.separator = true
+
+    local gap_item = _makeCoverGapItem(ctx_menu)
 
     local items_submenu = {
         -- Arrange Items: drag-to-reorder the visible elements. Disabled when fewer than 2 are active.
@@ -898,7 +1082,7 @@ function M.getMenuItems(ctx_menu)
                         for _, k in ipairs(_getElemOrder(pfx)) do
                             if not active_set[k] then new_order[#new_order+1] = k end
                         end
-                        G_reader_settings:saveSetting(pfx .. ELEM_ORDER_KEY, new_order)
+                        SUISettings:saveSetting(pfx .. ELEM_ORDER_KEY, new_order)
                         refresh()
                     end,
                 })
@@ -928,7 +1112,7 @@ function M.getMenuItems(ctx_menu)
                     keep_menu_open = true,
                     checked_func   = function() return getBarStyle(pfx) == "simple" end,
                     callback       = function()
-                        G_reader_settings:saveSetting(pfx .. BAR_STYLE_KEY, "simple")
+                        SUISettings:saveSetting(pfx .. BAR_STYLE_KEY, "simple")
                         refresh()
                     end,
                 },
@@ -938,7 +1122,7 @@ function M.getMenuItems(ctx_menu)
                     keep_menu_open = true,
                     checked_func   = function() return getBarStyle(pfx) == "with_pct" end,
                     callback       = function()
-                        G_reader_settings:saveSetting(pfx .. BAR_STYLE_KEY, "with_pct")
+                        SUISettings:saveSetting(pfx .. BAR_STYLE_KEY, "with_pct")
                         refresh()
                     end,
                 },
@@ -956,7 +1140,7 @@ function M.getMenuItems(ctx_menu)
                     keep_menu_open = true,
                     checked_func   = function() return getStatsStyle(pfx) == "default" end,
                     callback       = function()
-                        G_reader_settings:saveSetting(pfx .. STATS_STYLE_KEY, "default")
+                        SUISettings:saveSetting(pfx .. STATS_STYLE_KEY, "default")
                         refresh()
                     end,
                 },
@@ -966,7 +1150,7 @@ function M.getMenuItems(ctx_menu)
                     keep_menu_open = true,
                     checked_func   = function() return getStatsStyle(pfx) == "compact" end,
                     callback       = function()
-                        G_reader_settings:saveSetting(pfx .. STATS_STYLE_KEY, "compact")
+                        SUISettings:saveSetting(pfx .. STATS_STYLE_KEY, "compact")
                         refresh()
                     end,
                 },
@@ -978,7 +1162,26 @@ function M.getMenuItems(ctx_menu)
         _makeScaleItem(ctx_menu),
         _makeTextScaleItem(ctx_menu),
         thumb,
+        gap_item,
         Config.makeLabelToggleItem("currently", _("Currently Reading"), refresh, _lc),
+        {
+            text           = _lc("Frame"),
+            checked_func   = function() return SUISettings:isTrue(pfx .. "currently_show_frame") end,
+            keep_menu_open = true,
+            callback       = function()
+                SUISettings:saveSetting(pfx .. "currently_show_frame", not SUISettings:isTrue(pfx .. "currently_show_frame"))
+                refresh()
+            end,
+        },
+        {
+            text           = _lc("Solid Background"),
+            checked_func   = function() return SUISettings:isTrue(pfx .. "currently_solid_bg") end,
+            keep_menu_open = true,
+            callback       = function()
+                SUISettings:saveSetting(pfx .. "currently_solid_bg", not SUISettings:isTrue(pfx .. "currently_solid_bg"))
+                refresh()
+            end,
+        },
         {
             text           = _lc("Items"),
             sub_item_table = items_submenu,

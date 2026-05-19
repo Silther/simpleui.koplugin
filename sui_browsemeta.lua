@@ -5,6 +5,15 @@
 --   • Browse by Author  — groups all books under a base folder by author
 --   • Browse by Series  — groups all books under a base folder by series
 --
+-- This module supersedes the former sui_metabrowser.lua (an overlay-based
+-- FileChooser subclass that used a slow file-scan fallback).  All behaviour
+-- from that module has been absorbed here:
+--   • doc_props (title/authors/series/series_index) are now forwarded on
+--     every file_list item so CoverBrowser renderers display correct metadata.
+--   • mandatory text is contextual: author-mode shows series+index per book;
+--     series-mode shows the author name (trimmed to "First et al." for multi).
+--   • Series ordering uses numeric series_index via _sortFiles (unchanged).
+--
 -- Implementation overview
 -- -----------------------
 -- Virtual paths encode the browse state in a fake filesystem path that the
@@ -35,12 +44,15 @@
 --   M.getSavedMode()          — read persisted mode setting
 --   M.setSavedMode(mode)      — persist mode setting
 --   M.openVirtualCoverPicker(vpath, fc) — open cover-picker for a dim_list leaf
+--   M.getAuthorBookCount(fc, author)    — count books by author in current base_dir (cached)
+--   M.navigateToAuthorLeaf(fm, author)  — navigate FM directly to author virtual leaf
 
 local lfs     = require("libs/libkoreader-lfs")
 local util    = require("util")
 local ffiUtil = require("ffi/util")
 local logger  = require("logger")
-local _       = require("gettext")
+local _ = require("sui_i18n").translate
+local SUISettings = require("sui_store")
 
 -- ---------------------------------------------------------------------------
 -- Virtual path constants
@@ -51,17 +63,19 @@ local VROOT_SEP = "/" .. VROOT   -- pre-built; avoids alloc on every _findVroot
 
 local SYM_AUTHOR = "\u{F2C0}"
 local SYM_SERIES = "\u{ECD7}"
+local SYM_TAGS   = "\u{F02B}"
 local NULL_MARKER = "\u{2205}"
 
 local DIMS = {
-    author = { symbol = SYM_AUTHOR, db_column = "authors", label = _("Authors") },
-    series = { symbol = SYM_SERIES, db_column = "series",  label = _("Series")  },
+    author = { symbol = SYM_AUTHOR, db_column = "authors",  label = _("Authors"), multi_value = true  },
+    series = { symbol = SYM_SERIES, db_column = "series",   label = _("Series"),  multi_value = false },
+    tags   = { symbol = SYM_TAGS,   db_column = "keywords", label = _("Tags"),    multi_value = true  },
 }
 
 local SYM_TO_DIM = {}
 for k, v in pairs(DIMS) do SYM_TO_DIM[v.symbol] = k end
 
-local DIMS_ORDER = { "author", "series" }
+local DIMS_ORDER = { "author", "series", "tags" }
 
 -- ---------------------------------------------------------------------------
 -- Module state
@@ -74,6 +88,7 @@ local _FC_COVERS_KEY = "simpleui_fc_covers"
 local _meta_values_cache    = {}
 local _matching_files_cache = {}
 local _repr_file_cache      = {}
+local _author_count_cache   = {}  -- { [base_dir] = { [author_name] = count } }
 local _cache_base_dir       = nil
 
 -- Lazy module references — cached on first use, cleared on uninstall.
@@ -94,6 +109,7 @@ local function _clearCaches()
     for k in pairs(_meta_values_cache)    do _meta_values_cache[k]    = nil end
     for k in pairs(_matching_files_cache) do _matching_files_cache[k] = nil end
     for k in pairs(_repr_file_cache)      do _repr_file_cache[k]      = nil end
+    for k in pairs(_author_count_cache)   do _author_count_cache[k]   = nil end
 end
 
 local function _ensureCacheBaseDir(base_dir)
@@ -215,7 +231,7 @@ end
 -- ---------------------------------------------------------------------------
 
 -- Constant SQL base — never allocated at runtime.
-local _SQL_BASE = "SELECT directory, filename, title, authors, series, series_index"
+local _SQL_BASE = "SELECT directory, filename, title, authors, series, series_index, keywords"
                .. " FROM bookinfo WHERE directory GLOB ?"
 
 -- Returns { {fullpath, filename, title=, authors=, series=, series_index=}, ... }
@@ -232,8 +248,9 @@ local function _getMatchingFiles(base_dir, filters)
         local col, val = f[1], f[2]
         if val == false then
             sql = sql .. " AND " .. col .. " IS NULL"
-        elseif col == "authors" then
-            sql = sql .. " AND '\n'||authors||'\n' GLOB ?"
+        elseif col == "authors" or col == "keywords" then
+            -- Multi-value fields: newline-delimited, match exact token.
+            sql = sql .. " AND '\n'||" .. col .. "||'\n' GLOB ?"
             vars[#vars + 1] = "*\n" .. val .. "\n*"
         else
             sql = sql .. " AND " .. col .. "=?"
@@ -258,6 +275,7 @@ local function _getMatchingFiles(base_dir, filters)
                 authors      = row[4],
                 series       = row[5],
                 series_index = tonumber(row[6]),
+                keywords     = row[7],
             }
         end
     end)
@@ -283,20 +301,21 @@ local function _getMetadataValues(base_dir, dim_key)
     local first   = {}
 
     for _, row in ipairs(files) do
-        if dim_key == "author" then
-            local authors = row.authors
-            if authors and authors:find("\n", 1, true) then
-                for author in util.gsplit(authors, "\n") do
-                    if author ~= "" then
-                        if not grouped[author] then
-                            grouped[author] = 0
-                            first[author]   = row
+        if dim_key == "author" or dim_key == "tags" then
+            -- Multi-value dimension: one book can appear under several entries.
+            local raw = (dim_key == "author") and row.authors or row.keywords
+            if raw and raw:find("\n", 1, true) then
+                for token in util.gsplit(raw, "\n") do
+                    if token ~= "" then
+                        if not grouped[token] then
+                            grouped[token] = 0
+                            first[token]   = row
                         end
-                        grouped[author] = grouped[author] + 1
+                        grouped[token] = grouped[token] + 1
                     end
                 end
             else
-                local key = authors or false
+                local key = raw or false
                 if not grouped[key] then
                     grouped[key] = 0
                     first[key]   = row
@@ -304,6 +323,7 @@ local function _getMetadataValues(base_dir, dim_key)
                 grouped[key] = grouped[key] + 1
             end
         else
+            -- Single-value dimension (series).
             local key = row.series or false
             if not grouped[key] then
                 grouped[key] = 0
@@ -346,6 +366,7 @@ local function _sortFiles(files, dim_key)
     local is_author = (dim_key == "author")
     table.sort(files, function(a, b)
         if is_author then
+            -- In author mode group books by series, then by index within series.
             local as, bs = a.series, b.series
             if as ~= bs then return _strcollSafe(as, bs) end
         end
@@ -369,7 +390,7 @@ end
 local function _getRepresentativeFile(base_dir, dim_key, filter_value)
     local leaf_path = _leafPath(base_dir, dim_key, filter_value)
 
-    local overrides   = G_reader_settings:readSetting(_FC_COVERS_KEY) or {}
+    local overrides   = SUISettings:readSetting(_FC_COVERS_KEY) or {}
     local override_fp = overrides[leaf_path]
     if override_fp and lfs.attributes(override_fp, "mode") == "file" then
         _repr_file_cache[leaf_path] = override_fp
@@ -440,7 +461,7 @@ local function _getVirtualList(fc, path, collate)
             values = _getMetadataValues(base_dir, dim_key)
             _meta_values_cache[path] = values
         end
-        local overrides = G_reader_settings:readSetting(_FC_COVERS_KEY) or {}
+        local overrides = SUISettings:readSetting(_FC_COVERS_KEY) or {}
         for i, v in ipairs(values) do
             local val   = v[1]
             local label = (val == false or val == nil) and NULL_MARKER or val
@@ -465,6 +486,15 @@ local function _getVirtualList(fc, path, collate)
                         if not real_repr then real_repr = fullpath end
                     end
                 end
+
+                -- Skip virtual folders whose every book has been deleted from disk.
+                -- The bookinfo DB may still hold stale metadata for those files,
+                -- but showing an empty virtual folder would confuse the user.
+                if real_count == 0 then
+                    _repr_file_cache[vpath] = nil  -- evict any stale repr entry
+                    -- fall through to else branch: add a plain 'true' placeholder
+                    -- so the parent count (dirs) stays consistent for non-collate callers.
+                else
 
                 local item = fc:getListItem(nil, label, vpath, _fakeAttr(i), collate)
                 item.nb_sub_files = real_count
@@ -499,6 +529,7 @@ local function _getVirtualList(fc, path, collate)
                     item.representative_filepath = repr
                 end
                 dirs[#dirs + 1] = item
+                end -- real_count > 0
             else
                 dirs[#dirs + 1] = true
             end
@@ -514,6 +545,7 @@ local function _getVirtualList(fc, path, collate)
             _sortFiles(cached, dim_key)
             _matching_files_cache[path] = cached
         end
+        local is_author_dim = (dim_key == "author")  -- tags + series share the "else" path
         for _, row in ipairs(cached) do
             local fullpath = row[1]
             local fname    = row[2]
@@ -521,7 +553,39 @@ local function _getVirtualList(fc, path, collate)
             -- build each list item, and it doubles as a stale-entry filter.
             local attr = lfs.attributes(fullpath)
             if attr and attr.mode == "file" and fc:show_file(fname, fullpath) then
-                files[#files + 1] = fc:getListItem(path, fname, fullpath, attr, collate)
+                local item = fc:getListItem(path, fname, fullpath, attr, collate)
+                -- Forward metadata from the SQL row so CoverBrowser and list-view
+                -- renderers can display title/author/series without re-reading
+                -- the sidecar. Mirrors what sui_metabrowser did via _buildBookItems.
+                if row.title or row.authors or row.series then
+                    item.doc_props = {
+                        display_title = row.title,
+                        authors       = row.authors,
+                        series        = row.series,
+                        series_index  = row.series_index,
+                    }
+                end
+                -- Contextual mandatory text:
+                --   author mode  → series + index (gives reading-order context)
+                --   series mode  → first author name
+                --   tags mode    → first author name (same as series mode)
+                if collate then
+                    if is_author_dim then
+                        if row.series and row.series ~= "" then
+                            local m = row.series
+                            if row.series_index then
+                                m = m .. " #" .. tostring(row.series_index)
+                            end
+                            item.mandatory = m
+                        end
+                    else
+                        -- series and tags modes: show first author
+                        if row.authors and row.authors ~= "" then
+                            item.mandatory = row.authors:gsub("\n.*", " et al.")
+                        end
+                    end
+                end
+                files[#files + 1] = item
             end
         end
         return dirs, files
@@ -537,11 +601,11 @@ end
 local _BM_KEY = "simpleui_browsemeta_enabled"
 
 function M.isEnabled()
-    return G_reader_settings:nilOrTrue(_BM_KEY)
+    return SUISettings:nilOrTrue(_BM_KEY)
 end
 
 function M.setEnabled(v)
-    G_reader_settings:saveSetting(_BM_KEY, v)
+    SUISettings:saveSetting(_BM_KEY, v)
 end
 
 -- ---------------------------------------------------------------------------
@@ -566,11 +630,11 @@ end
 local _MODE_KEY = "simpleui_browsemeta_mode"
 
 function M.getSavedMode()
-    return G_reader_settings:readSetting(_MODE_KEY) or "normal"
+    return SUISettings:readSetting(_MODE_KEY) or "normal"
 end
 
 function M.setSavedMode(mode)
-    G_reader_settings:saveSetting(_MODE_KEY, mode)
+    SUISettings:saveSetting(_MODE_KEY, mode)
 end
 
 -- ---------------------------------------------------------------------------
@@ -580,14 +644,17 @@ end
 function M.exitToNormal(fc, fm)
     if not fc then return end
     local base = _baseDir(fc.path)
+    -- Persist "normal" BEFORE changeToPath so that if changeToPath errors out
+    -- (caught upstream by a pcall), the next session never tries to restore a
+    -- virtual path with the BM patches absent.
+    M.setSavedMode("normal")
+    fc._browse_by_meta_entry_path = nil
     if fm then fm._navbar_suppress_path_change = true end
     fc:changeToPath(base)
     if fm then fm._navbar_suppress_path_change = nil end
-    fc._browse_by_meta_entry_path = nil
     if fm and fm.updateTitleBarPath then
         pcall(function() fm:updateTitleBarPath(base) end)
     end
-    M.setSavedMode("normal")
 end
 
 function M.navigateTo(fm, mode)
@@ -612,9 +679,8 @@ function M.navigateTo(fm, mode)
         pcall(function() fm:updateTitleBarPath(target) end)
     end
     -- Force the titlebar to re-evaluate the back-button state for page 1.
-    -- genItemTable has already set _simpleui_has_go_up, but the titlebar
-    -- onGotoPage handler must run once more to pick it up when
-    -- lock_home_folder is active (same pattern as series grouping).
+    -- onGotoPage triggers _resolveIsSub which re-checks the path-based state,
+    -- ensuring the back button is correct when lock_home_folder is active.
     if fc.onGotoPage then
         pcall(function() fc:onGotoPage(1) end)
     end
@@ -665,6 +731,82 @@ function M.isAtVirtualRoot(fc, mode)
 end
 
 -- ---------------------------------------------------------------------------
+-- Author-dialog helpers
+-- ---------------------------------------------------------------------------
+
+-- Returns the number of books by *author_name* under the current FM base_dir.
+-- Result is cached for the lifetime of the session / until M.reset().
+-- Returns 0 when BM is unavailable or author is empty.
+function M.getAuthorBookCount(fc, author_name)
+    if not fc or not author_name or author_name == "" then return 0 end
+    local base = _baseDir(fc.path)
+    if not base then return 0 end
+
+    -- Check session cache first to avoid repeated SQL on every dialog open.
+    _author_count_cache[base] = _author_count_cache[base] or {}
+    local cached = _author_count_cache[base][author_name]
+    if cached ~= nil then return cached end
+
+    local files = _getMatchingFiles(base, { { "authors", author_name } })
+    local count = 0
+    for _, row in ipairs(files) do
+        local fullpath = row[1]
+        local fname    = row[2]
+        local attr = lfs.attributes(fullpath)
+        if attr and attr.mode == "file" and fc:show_file(fname, fullpath) then
+            count = count + 1
+        end
+    end
+    _author_count_cache[base][author_name] = count
+    return count
+end
+
+-- Navigates the FM directly to the virtual leaf for *author_name*, bypassing
+-- the top-level Authors list.  The up-button / back-button will land on the
+-- Authors root (not the real filesystem), matching the expected UX.
+--
+-- origin_file (optional): the book file that triggered this navigation.
+--   When provided, pressing back from the virtual leaf returns directly to the
+--   real folder where the book lives, with the list scrolled to that book.
+--   Without it, back lands on the Authors root (normal BrowseMeta behaviour).
+--
+-- Preconditions: BM must be installed (M.install() called).
+function M.navigateToAuthorLeaf(fm, author_name, origin_file)
+    if not fm or not author_name or author_name == "" then return end
+    local fc = fm.file_chooser
+    if not fc then return end
+
+    local base   = _baseDir(fc.path)
+    local target = _leafPath(base, "author", author_name)
+
+    -- Save the origin so onFolderUp can return to exactly the right place.
+    -- Stored on fc (not a module upvalue) so it survives across module reloads.
+    if origin_file then
+        -- real_path is the actual folder the file lives in.
+        local real_path = fc.path
+        if _isVirtual(real_path) then real_path = base end
+        fc._sui_author_dialog_origin = { path = real_path, file = origin_file }
+    else
+        fc._sui_author_dialog_origin = nil
+    end
+
+    -- Set the entry path to the Authors root so the up-button hierarchy is
+    -- correct when the user did NOT come from the dialog (normal BM flow).
+    fc._browse_by_meta_entry_path = _dimPath(base, "author")
+    fm._navbar_suppress_path_change = true
+    fc:changeToPath(target)
+    fm._navbar_suppress_path_change = nil
+    if fm.updateTitleBarPath then
+        pcall(function() fm:updateTitleBarPath(target) end)
+    end
+    if fc.onGotoPage then
+        pcall(function() fc:onGotoPage(1) end)
+    end
+    -- Persist "author" mode so the next session restores the virtual tree.
+    M.setSavedMode("author")
+end
+
+-- ---------------------------------------------------------------------------
 -- FileChooser patches
 -- ---------------------------------------------------------------------------
 
@@ -687,19 +829,19 @@ local _orig_realpath             = nil
 local _orig_showFileDialog       = nil
 
 local function _getCoverOverrides()
-    return G_reader_settings:readSetting(_FC_COVERS_KEY) or {}
+    return SUISettings:readSetting(_FC_COVERS_KEY) or {}
 end
 
 local function _saveCoverOverride(vpath, book_path)
     local t = _getCoverOverrides()
     t[vpath] = book_path
-    G_reader_settings:saveSetting(_FC_COVERS_KEY, t)
+    SUISettings:saveSetting(_FC_COVERS_KEY, t)
 end
 
 local function _clearCoverOverride(vpath)
     local t = _getCoverOverrides()
     t[vpath] = nil
-    G_reader_settings:saveSetting(_FC_COVERS_KEY, t)
+    SUISettings:saveSetting(_FC_COVERS_KEY, t)
 end
 
 local function _invalidateVirtualItem(menu, vpath)
@@ -713,6 +855,95 @@ local function _invalidateVirtualItem(menu, vpath)
         end
     end
     menu:updateItems(1, true)
+end
+
+-- ---------------------------------------------------------------------------
+-- _createCollectionFromVirtualFolder(vpath, fc)
+--
+-- Called from the onMenuHold / showFileDialog interceptors when the user
+-- long-presses a virtual meta leaf and selects "Create collection".
+--
+-- Behaviour:
+--   • Pre-fills the InputDialog with the leaf's filter value (author name,
+--     series name, or tag).  The user can edit it before confirming.
+--   • Calls ReadCollection:addCollection + addItem for every matching book,
+--     then writes the collection file once.
+--   • Shows an InfoMessage with the final count.
+--   • filter_value == false means the "no metadata" bucket (∅) — the name
+--     field is left empty so the user must type one.
+-- ---------------------------------------------------------------------------
+local function _createCollectionFromVirtualFolder(vpath, fc)  -- luacheck: ignore fc
+    local UIManager   = require("ui/uimanager")
+    local InfoMessage = require("ui/widget/infomessage")
+    local InputDialog = require("ui/widget/inputdialog")
+    local T           = require("ffi/util").template
+
+    local base_dir, dim_key, filter_value = _parseVirtualPath(vpath)
+    if not base_dir or not dim_key or filter_value == nil then return end
+    -- "No value" virtual folders (filter_value == false) have no meaningful
+    -- name and produce a collection without a clear identity.
+    if filter_value == false then return end
+
+    local suggested = (filter_value ~= false) and filter_value or ""
+
+    local RC = require("readcollection")
+
+    local input_dialog
+    input_dialog = InputDialog:new{
+        title   = _("New collection name"),
+        input   = suggested,
+        buttons = {{
+            {
+                text = _("Cancel"),
+                id   = "close",
+                callback = function()
+                    UIManager:close(input_dialog)
+                end,
+            },
+            {
+                text = _("Create"),
+                callback = function()
+                    local name = input_dialog:getInputText()
+                    if name == "" then return end
+                    UIManager:close(input_dialog)
+
+                    if RC.coll[name] then
+                        UIManager:show(InfoMessage:new{
+                            text = T(_("Collection already exists: %1"), name),
+                        })
+                        return
+                    end
+
+                    -- Fetch all books matching this virtual folder's filter.
+                    local col     = DIMS[dim_key].db_column
+                    local filters = (filter_value ~= false)
+                        and { { col, filter_value } }
+                        or  { { col, false } }
+                    local books = _getMatchingFiles(base_dir, filters)
+
+                    RC:addCollection(name)
+                    local count = 0
+                    for _, row in ipairs(books) do
+                        local fp = row[1]
+                        -- coll[name] is a fresh empty table, but guard anyway.
+                        if not RC.coll[name][fp] then
+                            RC:addItem(fp, name)
+                            count = count + 1
+                        end
+                    end
+                    RC:write({ [name] = true })
+
+                    UIManager:show(InfoMessage:new{
+                        text    = T(_("Collection \"%1\" created with %2 books."),
+                                    name, count),
+                        timeout = 3,
+                    })
+                end,
+            },
+        }},
+    }
+    UIManager:show(input_dialog)
+    input_dialog:onShowKeyboard()
 end
 
 local function _openVirtualCoverPicker(vpath, fc)
@@ -775,7 +1006,7 @@ local function _openVirtualCoverPicker(vpath, fc)
         callback = function() UIManager:close(picker) end,
     }}
 
-    picker = ButtonDialog:new{ title = _("Virtual folder cover"), buttons = buttons }
+    picker = ButtonDialog:new{ title = _("Folder cover"), title_align = "center", buttons = buttons }
     UIManager:show(picker)
 end
 
@@ -829,10 +1060,6 @@ local function _installPatches()
                     is_go_up = true,
                 })
             end
-            -- Notify the SimpleUI titlebar system whether a go-up exists,
-            -- so the back button is shown even when lock_home_folder is active
-            -- (mirrors the same pattern used by the series-grouping feature).
-            fc._simpleui_has_go_up = not hide_up and path ~= "/"
 
             if _is_windows then
                 for _, v in ipairs(item_table) do
@@ -917,6 +1144,19 @@ local function _installPatches()
         FileChooser.showFileDialog = function(fc, item)
             if item and item.path and _isVirtual(item.path) then
                 fc.book_props = nil
+                -- In mosaic/grid mode (display_mode_type == "mosaic") the
+                -- cover picker makes no sense, so leaf long-press only offers
+                -- "Create collection".  In list mode the full context menu
+                -- (_patched_menuhold) fires first and showFileDialog is never
+                -- reached for leaf items; this branch handles the mosaic path.
+                if item.is_virtual_meta_leaf then
+                    -- NULL_MARKER leaf (∅ / no metadata): long-press disabled.
+                    local _bd, _dk, fv = _parseVirtualPath(item.path)
+                    if fv == false then return true end
+                    _createCollectionFromVirtualFolder(item.path, fc)
+                end
+                -- Non-leaf virtual items (dim-root folders such as "Authors")
+                -- still return true silently — no sensible action to offer.
                 return true
             end
             return orig(fc, item)
@@ -928,12 +1168,57 @@ local function _installPatches()
         _orig_onMenuHold = FileChooser.onMenuHold
         local orig = _orig_onMenuHold
         FileChooser.onMenuHold = function(fc, item)
-            -- Intercept long-press on any virtual meta leaf (dim_list author/
-            -- series entries) and open the cover picker directly.  file_list
-            -- items (individual books inside a leaf) are also intercepted so
-            -- the cover picker is reachable there too.
+            -- Intercept long-press on any virtual meta leaf in list/list-image
+            -- modes.  In mosaic/grid mode this handler is not reached for
+            -- folder items — the CoverBrowser routes those through
+            -- showFileDialog instead (handled in _patched_showdialog above).
             if item and item.path and item.is_virtual_meta_leaf then
-                _openVirtualCoverPicker(item.path, fc)
+                local UIManager    = require("ui/uimanager")
+                local ButtonDialog = require("ui/widget/buttondialog")
+                local BD           = require("ui/bidi")
+                local dialog
+                local folder_name  = (item.text or item.path:match("([^/]+)$") or ""):gsub("/$", "")
+                local _bd, _dk, fv = _parseVirtualPath(item.path)
+                -- NULL_MARKER leaf (∅ / no metadata): long-press disabled.
+                if fv == false then return true end
+                dialog = ButtonDialog:new{
+                    title       = folder_name,
+                    title_align = "center",
+                    buttons = (function()
+                        local btns = {}
+                        -- Hide the cover picker in quad mosaic mode (the quad
+                        -- grid always auto-selects covers; single-cover override
+                        -- is not applicable in that mode).
+                        local in_list_view = fc and fc.display_mode_type == "list"
+                        local ok_fc_mod, FC = pcall(require, "sui_foldercovers")
+                        local effective_style = (ok_fc_mod and FC and FC.resolveStyle)
+                            and FC.resolveStyle(fc, item.path, item) or "single"
+                        if effective_style ~= "quad" or in_list_view then
+                            btns[#btns + 1] = {{
+                                text     = _("Set folder cover"),
+                                callback = function()
+                                    UIManager:close(dialog)
+                                    _openVirtualCoverPicker(item.path, fc)
+                                end,
+                            }}
+                        end
+                        if fv ~= false then
+                            btns[#btns + 1] = {{
+                                text     = _("Create collection"),
+                                callback = function()
+                                    UIManager:close(dialog)
+                                    _createCollectionFromVirtualFolder(item.path, fc)
+                                end,
+                            }}
+                        end
+                        btns[#btns + 1] = {{
+                            text     = _("Cancel"),
+                            callback = function() UIManager:close(dialog) end,
+                        }}
+                        return btns
+                    end)(),
+                }
+                UIManager:show(dialog)
                 return true
             end
             return orig(fc, item)

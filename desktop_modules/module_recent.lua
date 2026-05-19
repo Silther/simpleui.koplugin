@@ -18,7 +18,8 @@ local CenterContainer = require("ui/widget/container/centercontainer")
 local TextWidget      = require("ui/widget/textwidget")
 local VerticalGroup   = require("ui/widget/verticalgroup")
 local Screen          = Device.screen
-local _               = require("gettext")
+local Size            = require("ui/size")
+local _ = require("sui_i18n").translate
 
 local logger  = require("logger")
 local _SH = nil
@@ -33,6 +34,7 @@ end
 
 local Config       = require("sui_config")
 local UI           = require("sui_core")
+local SUISettings = require("sui_store")
 local PAD          = UI.PAD
 local PAD2         = UI.PAD2
 local MOD_GAP      = UI.MOD_GAP
@@ -41,18 +43,22 @@ local CLR_TEXT_SUB = UI.CLR_TEXT_SUB
 
 local _BASE_RB_PCT_FS = Screen:scaleBySize(8)  -- "XX% Read" label font size — base value
 
-local SETTING_PROGRESS = "recent_show_progress"  -- pfx .. this; default ON
-local SETTING_TEXT     = "recent_show_text"       -- pfx .. this; default ON
-local SETTING_OVERLAY  = "recent_show_overlay"    -- pfx .. this; default OFF
+local SETTING_PROGRESS      = "recent_show_progress"  -- pfx .. this; default ON
+local SETTING_TEXT          = "recent_show_text"       -- pfx .. this; default ON
+local SETTING_OVERLAY       = "recent_show_overlay"    -- pfx .. this; default OFF
+local SETTING_SHOW_FINISHED = "recent_show_finished"   -- pfx .. this; default OFF
 
 local function showProgress(pfx)
-    return G_reader_settings:readSetting(pfx .. SETTING_PROGRESS) ~= false
+    return SUISettings:readSetting(pfx .. SETTING_PROGRESS) ~= false
 end
 local function showText(pfx)
-    return G_reader_settings:readSetting(pfx .. SETTING_TEXT) ~= false
+    return SUISettings:readSetting(pfx .. SETTING_TEXT) ~= false
 end
 local function showOverlay(pfx)
-    return G_reader_settings:readSetting(pfx .. SETTING_OVERLAY) == true
+    return SUISettings:readSetting(pfx .. SETTING_OVERLAY) == true
+end
+local function showFinished(pfx)
+    return SUISettings:readSetting(pfx .. SETTING_SHOW_FINISHED) == true
 end
 
 
@@ -62,7 +68,9 @@ M.id          = "recent"
 M.name        = _("Recent Books")
 M.label       = _("Recent Books")
 M.enabled_key = "recent"
-M.default_on  = true
+M.default_on  = false
+M.has_covers  = true   -- activates e-ink dithering and cover poll
+M.is_book_mod = true   -- suppresses empty-state when active
 
 -- Called by teardown (via _PLUGIN_MODULES flush) to drop the cached reference
 -- to module_books_shared so a hot update picks up fresh code on next load.
@@ -78,6 +86,13 @@ function M.build(w, ctx)
     local lbl_scale   = Config.getItemLabelScale("recent", ctx.pfx)
     local D           = SH.getDims(scale, thumb_scale)
     local pct_fs = math.max(8, math.floor(_BASE_RB_PCT_FS * scale * lbl_scale))
+
+    -- Theme colors
+    local ok_ss, SUIStyle  = pcall(require, "sui_style")
+    local _theme_fg        = ok_ss and SUIStyle and SUIStyle.getThemeColor("fg")
+    local _theme_secondary = ok_ss and SUIStyle and SUIStyle.getThemeColor("text_secondary")
+    local _CLR_DARK_EFF    = _theme_fg or Blitbuffer.COLOR_BLACK
+    local CLR_TEXT_SUB_EFF = _theme_secondary or _theme_fg or CLR_TEXT_SUB
 
     local cols    = math.min(#ctx.recent_fps, 5)
     local cw      = D.RECENT_W
@@ -103,15 +118,16 @@ function M.build(w, ctx)
     local cell_h = use_overlay and (ch + badge_r) or D.RECENT_CELL_H
 
     local row = HorizontalGroup:new{ align = "top" }
+    local cover_slots = {}
     for i = 1, cols do
         local fp    = ctx.recent_fps[i]
         local bd    = SH.getBookData(fp, ctx.prefetched and ctx.prefetched[fp])
-        local cover = SH.getBookCover(fp, cw, ch, nil, 0.10) or SH.coverPlaceholder(bd.title, cw, ch)
+        local cover = SH.getBookCover(fp, cw, ch, nil, 0.10) or SH.coverPlaceholder(bd.title, bd.authors, cw, ch)
 
         -- Build cover layer: plain or with percentage badge overlaid.
         local cover_widget
         if use_overlay then
-            local pct_int = math.floor((bd.percent or 0) * 100)
+            local pct_int = math.floor((bd.percent or 0) * 100 + 0.5)
             local badge_d = badge_r * 2
             local badge = FrameContainer:new{
                 bordersize  = 0,
@@ -121,11 +137,11 @@ function M.build(w, ctx)
                 radius      = badge_r,
                 CenterContainer:new{
                     dimen = Geom:new{ w = badge_d, h = badge_d },
-                    TextWidget:new{
+                    UI.makeColoredText{
                         text    = string.format(_("%d%%"), pct_int),
                         face    = pct_face,
                         bold    = true,
-                        fgcolor = Blitbuffer.COLOR_BLACK,
+                        fgcolor = _CLR_DARK_EFF,
                     },
                 },
             }
@@ -155,11 +171,11 @@ function M.build(w, ctx)
 
         if draw_text then
             cell[#cell+1] = SH.vspan(draw_progress and D.RB_GAP2 or D.RB_GAP1, ctx.vspan_pool)
-            cell[#cell+1] = TextWidget:new{
-                text      = string.format(_("%d%% Read"), (bd.percent or 0) * 100),
+            cell[#cell+1] = UI.makeColoredText{
+                text      = string.format(_("%d%% Read"), math.floor((bd.percent or 0) * 100 + 0.5)),
                 face      = pct_face,
                 bold      = true,
-                fgcolor   = CLR_TEXT_SUB,
+                fgcolor   = CLR_TEXT_SUB_EFF,
                 width     = cw,
                 alignment = "center",
             }
@@ -184,6 +200,13 @@ function M.build(w, ctx)
             return true
         end
 
+        -- Record cover slot: cell[1] is cover_widget; if overlay, cover is at [1] inside it.
+        if use_overlay then
+            cover_slots[#cover_slots+1] = { container = cover_widget, idx = 1, fp = fp, w = cw, h = ch, align = nil, stretch = 0.10 }
+        else
+            cover_slots[#cover_slots+1] = { container = cell, idx = 1, fp = fp, w = cw, h = ch, align = nil, stretch = 0.10 }
+        end
+
         -- Keyboard focus: overlay a black rectangular border on this book cell
         -- when it is the currently selected keyboard-navigation item.
         local cell_widget = tappable
@@ -192,10 +215,10 @@ function M.build(w, ctx)
             cell_widget = OverlapGroup:new{
                 dimen = Geom:new{ w = cw, h = cell_h },
                 tappable,
-                LineWidget:new{ dimen = Geom:new{ w = cw, h = bw },    background = Blitbuffer.COLOR_BLACK },
-                LineWidget:new{ dimen = Geom:new{ w = cw, h = bw },    background = Blitbuffer.COLOR_BLACK, overlap_offset = {0, cell_h - bw} },
-                LineWidget:new{ dimen = Geom:new{ w = bw, h = cell_h }, background = Blitbuffer.COLOR_BLACK },
-                LineWidget:new{ dimen = Geom:new{ w = bw, h = cell_h }, background = Blitbuffer.COLOR_BLACK, overlap_offset = {cw - bw, 0} },
+                LineWidget:new{ dimen = Geom:new{ w = cw, h = bw },    background = _CLR_DARK_EFF },
+                LineWidget:new{ dimen = Geom:new{ w = cw, h = bw },    background = _CLR_DARK_EFF, overlap_offset = {0, cell_h - bw} },
+                LineWidget:new{ dimen = Geom:new{ w = bw, h = cell_h }, background = _CLR_DARK_EFF },
+                LineWidget:new{ dimen = Geom:new{ w = bw, h = cell_h }, background = _CLR_DARK_EFF, overlap_offset = {cw - bw, 0} },
             }
         end
 
@@ -205,10 +228,46 @@ function M.build(w, ctx)
         row[#row + 1] = cell_widget
     end
 
-    return FrameContainer:new{
-        bordersize = 0, padding = PAD, padding_top = 0, padding_bottom = 0,
+    local show_frame = SUISettings:isTrue(ctx.pfx .. "recent_show_frame")
+    local solid_bg   = SUISettings:isTrue(ctx.pfx .. "recent_solid_bg")
+    local has_box    = show_frame or solid_bg
+    local border_sz  = show_frame and 1 or 0
+    local radius     = has_box and math.floor(Screen:scaleBySize(12) * scale) or 0
+    local border_color = Blitbuffer.gray(0.72)
+    if ok_ss and SUIStyle then
+        border_color = SUIStyle.getThemeColor("separator") or border_color
+    end
+    local bg_color = nil
+    if solid_bg then
+        bg_color = (ok_ss and SUIStyle and SUIStyle.getThemeColor("bg")) or Blitbuffer.COLOR_WHITE
+    end
+
+    local result = FrameContainer:new{
+        bordersize = border_sz,
+        radius     = radius,
+        color      = border_color,
+        background = bg_color,
+        padding = PAD, padding_top = has_box and PAD or 0, padding_bottom = has_box and PAD or 0,
         row,
     }
+    result._cover_slots = cover_slots
+    return result
+end
+
+function M.updateCovers(widget, _ctx)
+    if not widget or not widget._cover_slots then return true end
+    local SH = getSH()
+    if not SH then return true end
+    local all_done = true
+    for _, slot in ipairs(widget._cover_slots) do
+        local new_cover = SH.getBookCover(slot.fp, slot.w, slot.h, slot.align, slot.stretch)
+        if new_cover then
+            slot.container[slot.idx] = new_cover
+        elseif not Config.isCoverMissing(slot.fp) then
+            all_done = false
+        end
+    end
+    return all_done
 end
 
 function M.getHeight(ctx)
@@ -230,6 +289,9 @@ function M.getHeight(ctx)
             if not showProgress(pfx) then h = h + D.RB_GAP1 end
             h = h + D.RB_LABEL_H
         end
+    end
+    if SUISettings:isTrue(pfx .. "recent_show_frame") or SUISettings:isTrue(pfx .. "recent_solid_bg") then
+        h = h + PAD * 2
     end
     return require("sui_config").getScaledLabelH() + h
 end
@@ -279,6 +341,24 @@ function M.getMenuItems(ctx_menu)
         _makeScaleItem(ctx_menu),
         label_item,
         Config.makeLabelToggleItem("recent", _("Recent Books"), refresh, _lc),
+        {
+            text           = _lc("Frame"),
+            checked_func   = function() return SUISettings:isTrue(pfx .. "recent_show_frame") end,
+            keep_menu_open = true,
+            callback       = function()
+                SUISettings:saveSetting(pfx .. "recent_show_frame", not SUISettings:isTrue(pfx .. "recent_show_frame"))
+                refresh()
+            end,
+        },
+        {
+            text           = _lc("Solid Background"),
+            checked_func   = function() return SUISettings:isTrue(pfx .. "recent_solid_bg") end,
+            keep_menu_open = true,
+            callback       = function()
+                SUISettings:saveSetting(pfx .. "recent_solid_bg", not SUISettings:isTrue(pfx .. "recent_solid_bg"))
+                refresh()
+            end,
+        },
         _makeThumbScaleItem(ctx_menu),
         {
             text           = _lc("Progress bar"),
@@ -286,7 +366,7 @@ function M.getMenuItems(ctx_menu)
             enabled_func   = function() return not showOverlay(pfx) end,
             keep_menu_open = true,
             callback       = function()
-                G_reader_settings:saveSetting(pfx .. SETTING_PROGRESS, not showProgress(pfx))
+                SUISettings:saveSetting(pfx .. SETTING_PROGRESS, not showProgress(pfx))
                 refresh()
             end,
         },
@@ -296,7 +376,7 @@ function M.getMenuItems(ctx_menu)
             enabled_func   = function() return not showOverlay(pfx) end,
             keep_menu_open = true,
             callback       = function()
-                G_reader_settings:saveSetting(pfx .. SETTING_TEXT, not showText(pfx))
+                SUISettings:saveSetting(pfx .. SETTING_TEXT, not showText(pfx))
                 refresh()
             end,
         },
@@ -305,7 +385,16 @@ function M.getMenuItems(ctx_menu)
             checked_func   = function() return showOverlay(pfx) end,
             keep_menu_open = true,
             callback       = function()
-                G_reader_settings:saveSetting(pfx .. SETTING_OVERLAY, not showOverlay(pfx))
+                SUISettings:saveSetting(pfx .. SETTING_OVERLAY, not showOverlay(pfx))
+                refresh()
+            end,
+        },
+        {
+            text           = _lc("Show finished books"),
+            checked_func   = function() return showFinished(pfx) end,
+            keep_menu_open = true,
+            callback       = function()
+                SUISettings:saveSetting(pfx .. SETTING_SHOW_FINISHED, not showFinished(pfx))
                 refresh()
             end,
         },

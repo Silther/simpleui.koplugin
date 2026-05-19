@@ -1,6 +1,7 @@
 -- module_coverdeck.lua
 -- Displays recent or TBR books as a cover-flow carousel.
 
+local Blitbuffer  = require("ffi/blitbuffer")
 local Device         = require("device")
 local Font           = require("ui/font")
 local FrameContainer = require("ui/widget/container/framecontainer")
@@ -11,12 +12,13 @@ local OverlapGroup   = require("ui/widget/overlapgroup")
 local TextWidget     = require("ui/widget/textwidget")
 local VerticalGroup  = require("ui/widget/verticalgroup")
 local Screen         = Device.screen
-local _              = require("gettext")
-local N_             = _.ngettext
+local _ = require("sui_i18n").translate
+local N_ = require("sui_i18n").ngettext
 local logger         = require("logger")
 
 local Config       = require("sui_config")
 local UI           = require("sui_core")
+local SUISettings = require("sui_store")
 local PAD          = UI.PAD
 local PAD2         = UI.PAD2
 local CLR_TEXT_SUB = UI.CLR_TEXT_SUB
@@ -64,10 +66,9 @@ end
 -- Settings keys
 -- ---------------------------------------------------------------------------
 
-local SETTING_INDEX     = "flow_recent_index"
-local SETTING_FP        = "flow_recent_fp"    -- GUARDA O FICHEIRO CENTRADO
-local SETTING_SOURCE    = "flow_recent_source"
-local SETTING_TITLE_POS = "coverdeck_title_pos"
+local SETTING_SOURCE        = "flow_recent_source"
+local SETTING_TITLE_POS     = "coverdeck_title_pos"
+local SETTING_SHOW_FINISHED = "coverdeck_show_finished"  -- pfx .. this; default OFF
 local ELEM_ORDER_KEY    = "flow_stats_order"
 
 local _ELEM_DEFAULT_ORDER = { "percent", "book_days", "book_time", "book_remaining" }
@@ -82,42 +83,28 @@ local _ELEM_LABELS = {
 -- Settings accessors
 -- ---------------------------------------------------------------------------
 
-local function getSelectorIndex(pfx)
-    return G_reader_settings:readSetting(pfx .. SETTING_INDEX) or 1
-end
-
-local function setSelectorIndex(pfx, idx)
-    G_reader_settings:saveSetting(pfx .. SETTING_INDEX, idx)
-end
-
-local function getSelectorFP(pfx)
-    return G_reader_settings:readSetting(pfx .. SETTING_FP)
-end
-
-local function setSelectorFP(pfx, fp)
-    if fp then
-        G_reader_settings:saveSetting(pfx .. SETTING_FP, fp)
-    end
-end
-
 local function getSource(pfx)
-    return G_reader_settings:readSetting(pfx .. SETTING_SOURCE) or "recent"
+    return SUISettings:readSetting(pfx .. SETTING_SOURCE) or "recent"
 end
 
 local function getTitlePos(pfx)
-    return G_reader_settings:readSetting(pfx .. SETTING_TITLE_POS) or "below"
+    return SUISettings:readSetting(pfx .. SETTING_TITLE_POS) or "below"
+end
+
+local function showFinished(pfx)
+    return SUISettings:readSetting(pfx .. SETTING_SHOW_FINISHED) == true
 end
 
 local function _showElem(pfx, key)
-    return G_reader_settings:nilOrTrue(pfx .. "flow_show_" .. key)
+    return SUISettings:nilOrTrue(pfx .. "flow_show_" .. key)
 end
 
 local function _toggleElem(pfx, key)
-    G_reader_settings:saveSetting(pfx .. "flow_show_" .. key, not _showElem(pfx, key))
+    SUISettings:saveSetting(pfx .. "flow_show_" .. key, not _showElem(pfx, key))
 end
 
 local function _getElemOrder(pfx)
-    local saved = G_reader_settings:readSetting(pfx .. ELEM_ORDER_KEY)
+    local saved = SUISettings:readSetting(pfx .. ELEM_ORDER_KEY)
     if type(saved) ~= "table" or #saved == 0 then return _ELEM_DEFAULT_ORDER end
     local seen, result = {}, {}
     for _i, v in ipairs(saved) do
@@ -325,7 +312,9 @@ M.id          = "coverdeck"
 M.name        = _("Cover Deck")
 M.label       = nil
 M.enabled_key = "coverdeck"
-M.default_on  = true
+M.default_on  = false
+M.has_covers  = true   -- activates e-ink dithering and cover poll
+M.is_book_mod = true   -- suppresses empty-state when active
 
 function M.reset()
     _SH                 = nil
@@ -362,10 +351,13 @@ end
 
 function M.build(w, ctx)
     local pfx    = ctx.pfx
-    local source = getSource(pfx)
 
-    logger.dbg("coverdeck: build source=" .. tostring(source) 
-        .. " current_fp=" .. tostring(ctx.current_fp) 
+    -- Use pre-read settings bundle from ctx when available (normal HS path).
+    local c = ctx.cfg and ctx.cfg.coverdeck
+    local source = c and c.source or getSource(pfx)
+
+    logger.dbg("coverdeck: build source=" .. tostring(source)
+        .. " current_fp=" .. tostring(ctx.current_fp)
         .. " recent_fps=" .. tostring(ctx.recent_fps and #ctx.recent_fps or "nil"))
 
     local fps = getFps(source, ctx)
@@ -377,14 +369,49 @@ function M.build(w, ctx)
     local SH = getSH()
     if not SH then return nil end
 
+    -- Theme colors
+    local ok_ss, SUIStyle  = pcall(require, "sui_style")
+    local _theme_fg        = ok_ss and SUIStyle and SUIStyle.getThemeColor("fg")
+    local _theme_secondary = ok_ss and SUIStyle and SUIStyle.getThemeColor("text_secondary")
+    local CLR_TEXT_EFF     = _theme_fg or Blitbuffer.COLOR_BLACK
+    local CLR_TEXT_SUB_EFF = _theme_secondary or _theme_fg or CLR_TEXT_SUB
+
     -- Scales
-    local scale       = Config.getModuleScale("coverdeck", pfx)
-    local thumb_scale = Config.getThumbScale("coverdeck", pfx)
-    local lbl_scale   = Config.getItemLabelScale("coverdeck", pfx)
+    local scale       = c and c.scale       or Config.getModuleScale("coverdeck", pfx)
+    local thumb_scale = c and c.thumb_scale or Config.getThumbScale("coverdeck", pfx)
+    local lbl_scale   = c and c.lbl_scale   or Config.getItemLabelScale("coverdeck", pfx)
     local cs          = scale * thumb_scale
 
-    -- Visibility flags (single source of truth shared with getHeight)
-    local vis           = getVisibleElements(pfx)
+    -- Visibility flags (use bundle when available, fall back to direct reads)
+    local vis
+    if c and c.show then
+        -- Build vis from the pre-read bundle, mirroring getVisibleElements().
+        local stats_order_saved = c.elem_order
+        local stats_order = (type(stats_order_saved) == "table" and #stats_order_saved > 0)
+            and (function()
+                local seen, result = {}, {}
+                for _, v in ipairs(stats_order_saved) do
+                    if _ELEM_LABELS[v] then seen[v] = true; result[#result+1] = v end
+                end
+                for _, v in ipairs(_ELEM_DEFAULT_ORDER) do
+                    if not seen[v] then result[#result+1] = v end
+                end
+                return result
+            end)()
+            or _ELEM_DEFAULT_ORDER
+        local has_stat = false
+        for _, key in ipairs(stats_order) do
+            if c.show[key] then has_stat = true; break end
+        end
+        vis = {
+            title       = c.show.title,
+            progress    = c.show.progress,
+            has_stat    = has_stat,
+            stats_order = stats_order,
+        }
+    else
+        vis = getVisibleElements(pfx)
+    end
     local show_title    = vis.title
     local show_progress = vis.progress
     local stats_order   = vis.stats_order
@@ -406,58 +433,61 @@ function M.build(w, ctx)
     local centerY     = math.floor(center_h / 2) + TOP_CLEAR
 
     local count  = #fps
-    local curIdx = getSelectorIndex(pfx)
-    local last_fp = getSelectorFP(pfx)
-
-    -- AJUSTE INTELIGENTE DE ÍNDICE: Segue o livro mesmo que a sua posição no histórico tenha mudado.
-    -- Ambas as fontes (recent ≤10, tbr ≤5) têm listas curtas — loop linear é suficiente.
-    if last_fp then
-        local found_idx
-        for i, fp in ipairs(fps) do
-            if fp == last_fp then found_idx = i; break end
-        end
-        if found_idx and found_idx ~= curIdx then
-            curIdx = found_idx
-            setSelectorIndex(pfx, curIdx)
-        end
-    end
-
+    -- The centre is always fps[1] by default. Swipe navigation is session-scoped:
+    -- stored in ctx (which lives for the homescreen session) but not persisted
+    -- across sessions in settings.
+    local curIdx = ctx.coverdeck_cur_idx or 1
     if curIdx > count then curIdx = 1 end
-    
-    -- Lembra sempre qual é o livro (file path) que ficou no centro
-    setSelectorFP(pfx, fps[curIdx])
+    ctx.coverdeck_cur_idx = curIdx
 
     -- Covers
     local function buildCover(fp, cw, ch, align)
         local bd    = SH.getBookData(fp, ctx.prefetched and ctx.prefetched[fp])
-        local cover = SH.getBookCover(fp, cw, ch, align, 0.20) or SH.coverPlaceholder(bd.title, cw, ch)
+        local cover = SH.getBookCover(fp, cw, ch, align, 0.20) or SH.coverPlaceholder(bd.title, bd.authors, cw, ch)
         return cover
     end
 
     local items = {}
+    local cover_slots = {}  -- parallel: {fp, w, h, align} for each items entry
     if count >= 5 then
         items[#items+1] = buildCover(fps[carouselIdx(curIdx, -2, count)], far_w, far_h, "left")
         items[#items].overlap_offset = { math.floor(centerX - half_cw - offset_far),         yTopOf(centerY, far_h) }
+        cover_slots[#cover_slots+1] = { fp = fps[carouselIdx(curIdx, -2, count)], w = far_w,  h = far_h,  align = "left",
+                                        overlap_offset = items[#items].overlap_offset }
         items[#items+1] = buildCover(fps[carouselIdx(curIdx, 2, count)], far_w, far_h, "right")
         items[#items].overlap_offset = { math.floor(centerX + half_cw + offset_far - far_w), yTopOf(centerY, far_h) }
+        cover_slots[#cover_slots+1] = { fp = fps[carouselIdx(curIdx, 2, count)],  w = far_w,  h = far_h,  align = "right",
+                                        overlap_offset = items[#items].overlap_offset }
     end
     if count >= 2 then
         items[#items+1] = buildCover(fps[carouselIdx(curIdx, -1, count)], side_w, side_h, "left")
         items[#items].overlap_offset = { math.floor(centerX - half_cw - offset_near),          yTopOf(centerY, side_h) }
+        cover_slots[#cover_slots+1] = { fp = fps[carouselIdx(curIdx, -1, count)], w = side_w, h = side_h, align = "left",
+                                        overlap_offset = items[#items].overlap_offset }
     end
     if count >= 3 then
         items[#items+1] = buildCover(fps[carouselIdx(curIdx, 1, count)], side_w, side_h, "right")
         items[#items].overlap_offset = { math.floor(centerX + half_cw + offset_near - side_w), yTopOf(centerY, side_h) }
+        cover_slots[#cover_slots+1] = { fp = fps[carouselIdx(curIdx, 1, count)],  w = side_w, h = side_h, align = "right",
+                                        overlap_offset = items[#items].overlap_offset }
     end
     items[#items+1] = buildCover(fps[curIdx], center_w, center_h, "center")
     items[#items].overlap_offset = { math.floor(centerX - half_cw), yTopOf(centerY, center_h) }
+    cover_slots[#cover_slots+1] = { fp = fps[curIdx], w = center_w, h = center_h, align = "center",
+                                    overlap_offset = items[#items].overlap_offset }
 
     -- Tappable carousel container
     local group_h  = center_h + TOP_CLEAR
+    local overlap  = OverlapGroup:new{ dimen = Geom:new{ w = inner_w, h = group_h }, unpack(items) }
+    -- Annotate each cover_slot with its container+index inside the OverlapGroup.
+    for i, slot in ipairs(cover_slots) do
+        slot.container = overlap
+        slot.idx       = i
+        slot.stretch   = 0.20
+    end
     local tappable = InputContainer:new{
         dimen    = Geom:new{ w = inner_w, h = group_h },
-        [1]      = OverlapGroup:new{ dimen = Geom:new{ w = inner_w, h = group_h }, unpack(items) },
-        _pfx     = pfx,
+        [1]      = overlap,
         _hs      = ctx._hs_widget,
         _open_fn = ctx.open_fn,
         _fps     = fps,
@@ -470,15 +500,17 @@ function M.build(w, ctx)
     function tappable:onTap(_, ges)
         local x = ges.pos.x - self.dimen.x
         if x < self._mid - self._half_cw then
-            local new_idx = (self._cur - 2 + self._count) % self._count + 1
-            setSelectorIndex(self._pfx, new_idx)
-            setSelectorFP(self._pfx, self._fps[new_idx])
-            if self._hs then self._hs:_refreshImmediate(false) end
+            self._cur = (self._cur - 2 + self._count) % self._count + 1
+            if self._hs then
+                self._hs:_setCoverdeckIdx(self._cur)
+                self._hs:_refreshImmediate(true)
+            end
         elseif x > self._mid + self._half_cw then
-            local new_idx = self._cur % self._count + 1
-            setSelectorIndex(self._pfx, new_idx)
-            setSelectorFP(self._pfx, self._fps[new_idx])
-            if self._hs then self._hs:_refreshImmediate(false) end
+            self._cur = self._cur % self._count + 1
+            if self._hs then
+                self._hs:_setCoverdeckIdx(self._cur)
+                self._hs:_refreshImmediate(true)
+            end
         else
             if self._open_fn then self._open_fn(self._fps[self._cur]) end
         end
@@ -487,16 +519,18 @@ function M.build(w, ctx)
 
     function tappable:onSwipe(_, ges)
         if ges.direction == "east" then
-            local new_idx = (self._cur - 2 + self._count) % self._count + 1
-            setSelectorIndex(self._pfx, new_idx)
-            setSelectorFP(self._pfx, self._fps[new_idx])
-            if self._hs then self._hs:_refreshImmediate(false) end
+            self._cur = (self._cur - 2 + self._count) % self._count + 1
+            if self._hs then
+                self._hs:_setCoverdeckIdx(self._cur)
+                self._hs:_refreshImmediate(true)
+            end
             return true
         elseif ges.direction == "west" then
-            local new_idx = self._cur % self._count + 1
-            setSelectorIndex(self._pfx, new_idx)
-            setSelectorFP(self._pfx, self._fps[new_idx])
-            if self._hs then self._hs:_refreshImmediate(false) end
+            self._cur = self._cur % self._count + 1
+            if self._hs then
+                self._hs:_setCoverdeckIdx(self._cur)
+                self._hs:_refreshImmediate(true)
+            end
             return true
         end
         return false
@@ -512,17 +546,18 @@ function M.build(w, ctx)
     local title_fs  = math.floor(Screen:scaleBySize(12) * scale * lbl_scale)
     local info_fs   = math.floor(Screen:scaleBySize(8)  * scale * lbl_scale)
     local bar_h     = math.max(1, math.floor(Screen:scaleBySize(7) * scale))
-    local title_pos = getTitlePos(pfx)
+    local title_pos = c and c.title_pos or getTitlePos(pfx)
     local face_title = Font:getFace("smallinfofont", math.max(8, title_fs))
     local face_info  = Font:getFace("smallinfofont", math.max(7, info_fs))
 
     -- Title widget
     local title_widget
     if show_title then
-        title_widget  = TextWidget:new{
+        title_widget  = UI.makeColoredText{
             text      = truncateTitle(bd.title, 30),
             face      = face_title,
             bold      = true,
+            fgcolor   = CLR_TEXT_EFF,
             width     = inner_w,
             alignment = "center",
         }
@@ -568,7 +603,7 @@ function M.build(w, ctx)
         if _showElem(pfx, key) then
             local text
             if key == "percent" then
-                text = string.format(_("%d%% Read"), math.floor((bd.percent or 0) * 100))
+                text = string.format(_("%d%% Read"), math.floor((bd.percent or 0) * 100 + 0.5))
             elseif bstats then
                 if key == "book_days" and bstats.days and bstats.days > 0 then
                     text = string.format(N_("%d day of reading", "%d days of reading", bstats.days), bstats.days)
@@ -590,10 +625,10 @@ function M.build(w, ctx)
 
     if #stats_parts > 0 then
         if #meta > 0 then meta[#meta+1] = SH.vspan(PAD2, ctx.vspan_pool) end
-        meta[#meta+1] = TextWidget:new{
+        meta[#meta+1] = UI.makeColoredText{
             text      = table.concat(stats_parts, " · "),
             face      = face_info,
-            fgcolor   = CLR_TEXT_SUB,
+            fgcolor   = CLR_TEXT_SUB_EFF,
             width     = inner_w,
             alignment = "center",
         }
@@ -631,15 +666,32 @@ function M.build(w, ctx)
         end)
     end
 
-    return FrameContainer:new{
+    local result = FrameContainer:new{
         bordersize = 0, padding = PAD, padding_top = PAD, padding_bottom = 0,
         final_vg,
     }
+    result._cover_slots = cover_slots
+    return result
 end
 
--- ---------------------------------------------------------------------------
--- getHeight
--- ---------------------------------------------------------------------------
+function M.updateCovers(widget, _ctx)
+    if not widget or not widget._cover_slots then return true end
+    local SH = getSH()
+    if not SH then return true end
+    local all_done = true
+    for _, slot in ipairs(widget._cover_slots) do
+        local new_cover = SH.getBookCover(slot.fp, slot.w, slot.h, slot.align, slot.stretch)
+        if new_cover then
+            -- Use the overlap_offset recorded at build() time — the current
+            -- widget at slot.idx may be a placeholder with no overlap_offset.
+            new_cover.overlap_offset = slot.overlap_offset
+            slot.container[slot.idx] = new_cover
+        elseif not Config.isCoverMissing(slot.fp) then
+            all_done = false
+        end
+    end
+    return all_done
+end
 
 function M.getHeight(ctx)
     local pfx         = ctx and ctx.pfx or ""
@@ -728,7 +780,7 @@ function M.getMenuItems(ctx_menu)
                 text         = _lc("Recent Books"), radio = true,
                 checked_func = function() return getSource(pfx) == "recent" end,
                 callback     = function()
-                    G_reader_settings:saveSetting(pfx .. SETTING_SOURCE, "recent")
+                    SUISettings:saveSetting(pfx .. SETTING_SOURCE, "recent")
                     refresh()
                 end,
             },
@@ -736,7 +788,7 @@ function M.getMenuItems(ctx_menu)
                 text         = _lc("To Be Read"), radio = true,
                 checked_func = function() return getSource(pfx) == "tbr" end,
                 callback     = function()
-                    G_reader_settings:saveSetting(pfx .. SETTING_SOURCE, "tbr")
+                    SUISettings:saveSetting(pfx .. SETTING_SOURCE, "tbr")
                     refresh()
                 end,
             },
@@ -750,7 +802,7 @@ function M.getMenuItems(ctx_menu)
                 text         = _lc("Above"), radio = true,
                 checked_func = function() return getTitlePos(pfx) == "above" end,
                 callback     = function()
-                    G_reader_settings:saveSetting(pfx .. SETTING_TITLE_POS, "above")
+                    SUISettings:saveSetting(pfx .. SETTING_TITLE_POS, "above")
                     refresh()
                 end,
             },
@@ -758,7 +810,7 @@ function M.getMenuItems(ctx_menu)
                 text         = _lc("Below"), radio = true,
                 checked_func = function() return getTitlePos(pfx) == "below" end,
                 callback     = function()
-                    G_reader_settings:saveSetting(pfx .. SETTING_TITLE_POS, "below")
+                    SUISettings:saveSetting(pfx .. SETTING_TITLE_POS, "below")
                     refresh()
                 end,
             },
@@ -797,7 +849,7 @@ function M.getMenuItems(ctx_menu)
                             for _i, k in ipairs(_getElemOrder(pfx)) do
                                 if not active_set[k] then new_order[#new_order+1] = k end
                             end
-                            G_reader_settings:saveSetting(pfx .. ELEM_ORDER_KEY, new_order)
+                            SUISettings:saveSetting(pfx .. ELEM_ORDER_KEY, new_order)
                             refresh()
                         end,
                     })
@@ -815,6 +867,15 @@ function M.getMenuItems(ctx_menu)
     menu[#menu+1] = source_item
     menu[#menu+1] = title_pos_item
     menu[#menu+1] = items_item
+    menu[#menu+1] = {
+        text           = _lc("Show finished books"),
+        checked_func   = function() return showFinished(pfx) end,
+        keep_menu_open = true,
+        callback       = function()
+            SUISettings:saveSetting(pfx .. SETTING_SHOW_FINISHED, not showFinished(pfx))
+            refresh()
+        end,
+    }
     return menu
 end
 

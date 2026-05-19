@@ -17,12 +17,13 @@ local UIManager       = require("ui/uimanager")
 local VerticalGroup   = require("ui/widget/verticalgroup")
 local VerticalSpan    = require("ui/widget/verticalspan")
 local Screen          = Device.screen
-local _               = require("gettext")
-local N_              = _.ngettext
+local _ = require("sui_i18n").translate
+local N_ = require("sui_i18n").ngettext
 local logger          = require("logger")
 local Config          = require("sui_config")
 
 local UI           = require("sui_core")
+local SUISettings = require("sui_store")
 local PAD          = UI.PAD
 local PAD2         = UI.PAD2
 local LABEL_H      = UI.LABEL_H
@@ -52,6 +53,13 @@ local _BASE_BOT_PAD = Screen:scaleBySize(18)
 -- at call time. This means the landscape override in sui_homescreen
 -- (Config.getModuleScale *= 0.65) is automatically honoured, just like the
 -- default layout.
+-- Canonical percentage formatter: rounds correctly via C runtime.
+-- Mirrors SH.pctStr from module_books_shared; duplicated here to avoid
+-- loading that module just for formatting.
+local function _pctStr(pct)
+    return string.format("%.0f%%", (pct or 0) * 100)
+end
+
 local function _compactDims(scale)
     scale = scale or 1.0
     local row_fs = math.max(7, math.floor(_BASE_ROW_FS * scale))
@@ -72,17 +80,17 @@ end
 local function _getYearStr() return os.date("%Y") end
 
 -- Settings keys
-local SHOW_ANNUAL = "navbar_reading_goals_show_annual"
-local SHOW_DAILY  = "navbar_reading_goals_show_daily"
-local LAYOUT_KEY  = "navbar_reading_goals_layout"  -- "default" | "compact"
+local SHOW_ANNUAL = "simpleui_reading_goals_show_annual"
+local SHOW_DAILY  = "simpleui_reading_goals_show_daily"
+local LAYOUT_KEY  = "simpleui_reading_goals_layout"  -- "default" | "compact"
 
-local function isCompact()    return G_reader_settings:readSetting(LAYOUT_KEY) == "compact" end
-local function showAnnual()   return G_reader_settings:readSetting(SHOW_ANNUAL) ~= false end
-local function showDaily()    return G_reader_settings:readSetting(SHOW_DAILY)  ~= false end
+local function isCompact()    return SUISettings:readSetting(LAYOUT_KEY) == "compact" end
+local function showAnnual()   return SUISettings:readSetting(SHOW_ANNUAL) ~= false end
+local function showDaily()    return SUISettings:readSetting(SHOW_DAILY)  ~= false end
 
-local function getAnnualGoal()     return G_reader_settings:readSetting("navbar_reading_goal") or 0 end
-local function getAnnualPhysical() return G_reader_settings:readSetting("navbar_reading_goal_physical") or 0 end
-local function getDailyGoalSecs()  return G_reader_settings:readSetting("navbar_daily_reading_goal_secs") or 0 end
+local function getAnnualGoal()     return SUISettings:readSetting("simpleui_reading_goal") or 0 end
+local function getAnnualPhysical() return SUISettings:readSetting("simpleui_reading_goal_physical") or 0 end
+local function getDailyGoalSecs()  return SUISettings:readSetting("simpleui_daily_reading_goal_secs") or 0 end
 
 -- Formats seconds as "Xh Ym" / "Xh" / "Ym"
 local function formatDuration(secs)
@@ -183,7 +191,7 @@ end
 -- Builds a single inline row: Label [bar] XX%  detail
 -- Used by the Compact layout. All elements are horizontally laid out and vertically centred.
 -- lbl_w is pre-computed by _measureLblW so both rows share the same column width.
-local function buildCompactGoalRow(inner_w, lbl_w, pct_w, label_str, pct, pct_str, detail_str, on_tap, cd)
+local function buildCompactGoalRow(inner_w, lbl_w, pct_w, label_str, pct, pct_str, detail_str, on_tap, cd, clr_sub, clr_blk)
     local LeftContainer  = require("ui/widget/container/leftcontainer")
     local RightContainer = require("ui/widget/container/rightcontainer")
 
@@ -213,30 +221,31 @@ local function buildCompactGoalRow(inner_w, lbl_w, pct_w, label_str, pct, pct_st
         return RightContainer:new{ dimen = Geom:new{ w = col_w, h = ROW_H }, child }
     end
 
+    local eff_blk = clr_blk or _CLR_TEXT_LBL
     local row = HorizontalGroup:new{
         align = "center",
-        vcenter_left(TextWidget:new{
+        vcenter_left(UI.makeColoredText{
             text    = label_str,
             face    = cd.face_row,
             bold    = true,
-            fgcolor = _CLR_TEXT_LBL,
+            fgcolor = eff_blk,
             width   = lbl_w,
         }, lbl_w),
         HorizontalSpan:new{ width = LBL_BAR_GAP },
         vcenter_left(buildProgressBar(bar_w, pct, cd.bar_h), bar_w),
         HorizontalSpan:new{ width = BAR_PCT_GAP },
-        vcenter_left(TextWidget:new{
+        vcenter_left(UI.makeColoredText{
             text    = pct_str,
             face    = cd.face_row,
             bold    = true,
-            fgcolor = _CLR_TEXT_PCT,
+            fgcolor = eff_blk,
             width   = PCT_W,
         }, PCT_W),
         HorizontalSpan:new{ width = PCT_DETAIL_GAP },
-        vcenter_right(TextWidget:new{
+        vcenter_right(UI.makeColoredText{
             text      = detail_str,
             face      = cd.face_sub,
-            fgcolor   = CLR_TEXT_SUB,
+            fgcolor   = clr_sub or CLR_TEXT_SUB,
             width     = DETAIL_W,
             alignment = "right",
         }, DETAIL_W),
@@ -269,7 +278,9 @@ end
 
 -- Builds a two-line goal row: label + bar + pct on the first line, detail text below.
 -- Used by the Default layout. Accepts a pre-computed dims table from _scaledDims.
-local function buildGoalRow(inner_w, label_str, pct, pct_str, detail_str, on_tap, d)
+local function buildGoalRow(inner_w, label_str, pct, pct_str, detail_str, on_tap, d, clr_sub_eff, clr_blk_eff)
+    clr_sub_eff = clr_sub_eff or CLR_TEXT_SUB
+    clr_blk_eff = clr_blk_eff or _CLR_TEXT_LBL
     local PCT_W       = d.pct_w
     local LBL_BAR_GAP = d.col_gap
     local BAR_PCT_GAP = d.col_gap
@@ -284,30 +295,30 @@ local function buildGoalRow(inner_w, label_str, pct, pct_str, detail_str, on_tap
         align = "left",
         HorizontalGroup:new{
             align = "center",
-            TextWidget:new{
+            UI.makeColoredText{
                 text    = label_str,
                 face    = d.face_row,
                 bold    = true,
-                fgcolor = _CLR_TEXT_LBL,
+                fgcolor = clr_blk_eff,
                 width   = d.lbl_w,
             },
             HorizontalSpan:new{ width = LBL_BAR_GAP },
             buildProgressBar(bar_w, pct, d.bar_h),
             HorizontalSpan:new{ width = BAR_PCT_GAP },
-            TextWidget:new{
+            UI.makeColoredText{
                 text      = pct_str,
                 face      = d.face_row,
                 bold      = true,
-                fgcolor   = _CLR_TEXT_PCT,
+                fgcolor   = clr_blk_eff,
                 width     = PCT_W,
                 alignment = "right",
             },
         },
         VerticalSpan:new{ width = d.sub_gap },
-        TextWidget:new{
+        UI.makeColoredText{
             text    = detail_str,
             face    = d.face_sub,
-            fgcolor = CLR_TEXT_SUB,
+            fgcolor = clr_sub_eff,
             width   = inner_w,
         },
     }
@@ -357,7 +368,7 @@ local function showAnnualGoalDialog(on_confirm)
         value_min   = 0, value_max = 365, value_step = 1,
         ok_text     = _("Save"), cancel_text = _("Cancel"),
         callback    = function(spin)
-            G_reader_settings:saveSetting("navbar_reading_goal", math.floor(spin.value))
+            SUISettings:saveSetting("simpleui_reading_goal", math.floor(spin.value))
             _refreshHS()
             if on_confirm then on_confirm() end
         end,
@@ -373,7 +384,7 @@ local function showAnnualPhysicalDialog(on_confirm)
         value       = getAnnualPhysical(), value_min = 0, value_max = 365, value_step = 1,
         ok_text     = _("Save"), cancel_text = _("Cancel"),
         callback    = function(spin)
-            G_reader_settings:saveSetting("navbar_reading_goal_physical", math.floor(spin.value))
+            SUISettings:saveSetting("simpleui_reading_goal_physical", math.floor(spin.value))
             _refreshHS()
             if on_confirm then on_confirm() end
         end,
@@ -390,7 +401,7 @@ local function showDailySettingsDialog(on_confirm)
         value       = cur_minutes, value_min = 0, value_max = 720, value_step = 5,
         ok_text     = _("Save"), cancel_text = _("Cancel"),
         callback    = function(spin)
-            G_reader_settings:saveSetting("navbar_daily_reading_goal_secs",
+            SUISettings:saveSetting("simpleui_daily_reading_goal_secs",
                 math.floor(spin.value) * 60)
             _refreshHS()
             if on_confirm then on_confirm() end
@@ -405,7 +416,7 @@ local function _annualData(books_read)
     local pct, pct_str
     if goal > 0 then
         pct     = read / goal
-        pct_str = string.format("%d%%", math.floor(pct * 100))
+        pct_str = _pctStr(pct)
     else
         pct     = 1.0
         pct_str = ""
@@ -425,7 +436,7 @@ local function _dailyData(today_secs)
     local pct, pct_str
     if goal_secs > 0 then
         pct     = today_secs / goal_secs
-        pct_str = string.format("%d%%", math.floor(pct * 100))
+        pct_str = _pctStr(pct)
     else
         pct     = 1.0
         pct_str = ""
@@ -481,10 +492,19 @@ function M.build(w, ctx)
     local rows    = VerticalGroup:new{ align = "left" }
     local compact = isCompact()
 
+    -- Theme
+    local ok_ss, SUIStyle  = pcall(require, "sui_style")
+    local _theme_fg        = ok_ss and SUIStyle and SUIStyle.getThemeColor("fg")
+    local _theme_secondary = ok_ss and SUIStyle and SUIStyle.getThemeColor("text_secondary")
+    local CLR_TEXT_BLK_EFF = _theme_fg or _CLR_TEXT_LBL
+    local CLR_TEXT_SUB_EFF = _theme_secondary or _theme_fg or CLR_TEXT_SUB
+
+    local scale = Config.getModuleScale("reading_goals", ctx.pfx)
+
     if compact then
         -- Compute compact dims using Config.getModuleScale so the landscape
         -- override in sui_homescreen (scale *= 0.65) is automatically honoured.
-        local cd = _compactDims(Config.getModuleScale("reading_goals", ctx.pfx))
+        local cd = _compactDims(scale)
         -- Capture year string once — avoids repeated os.date calls.
         local year_str = _getYearStr()
         -- Pre-compute data for both rows so we can measure pct_w across both
@@ -502,7 +522,7 @@ function M.build(w, ctx)
             local lbl_w = _measureLblW({ year_str }, cd.face_row, cd.lbl_w)
             rows[#rows+1] = buildCompactGoalRow(
                 inner_w, lbl_w, pct_w, year_str, ann_pct, ann_pct_str, ann_detail,
-                function() showAnnualGoalDialog() end, cd)
+                function() showAnnualGoalDialog() end, cd, CLR_TEXT_SUB_EFF, CLR_TEXT_BLK_EFF)
         end
         if show_ann and show_day then
             rows[#rows+1] = VerticalSpan:new{ width = cd.row_gap }
@@ -511,10 +531,9 @@ function M.build(w, ctx)
             local lbl_w = _measureLblW({ _("Today") }, cd.face_row, cd.lbl_w)
             rows[#rows+1] = buildCompactGoalRow(
                 inner_w, lbl_w, pct_w, _("Today"), day_pct, day_pct_str, day_detail,
-                function() showDailySettingsDialog() end, cd)
+                function() showDailySettingsDialog() end, cd, CLR_TEXT_SUB_EFF, CLR_TEXT_BLK_EFF)
         end
     else
-        local scale    = Config.getModuleScale("reading_goals", ctx.pfx)
         local d        = _scaledDims(scale)
         -- Capture year string once — avoids repeated os.date calls.
         local year_str = _getYearStr()
@@ -526,7 +545,7 @@ function M.build(w, ctx)
             d.lbl_w = ann_lbl_w
             rows[#rows+1] = buildGoalRow(
                 inner_w, year_str, pct, pct_str, detail,
-                function() showAnnualGoalDialog() end, d)
+                function() showAnnualGoalDialog() end, d, CLR_TEXT_SUB_EFF, CLR_TEXT_BLK_EFF)
         end
         if show_ann and show_day then
             rows[#rows+1] = VerticalSpan:new{ width = d.row_gap }
@@ -537,13 +556,33 @@ function M.build(w, ctx)
             d.lbl_w = day_lbl_w
             rows[#rows+1] = buildGoalRow(
                 inner_w, _("Today"), pct, pct_str, detail,
-                function() showDailySettingsDialog() end, d)
+                function() showDailySettingsDialog() end, d, CLR_TEXT_SUB_EFF, CLR_TEXT_BLK_EFF)
         end
     end
 
+    local show_frame = SUISettings:isTrue(ctx.pfx .. "reading_goals_show_frame")
+    local solid_bg   = SUISettings:isTrue(ctx.pfx .. "reading_goals_solid_bg")
+    local has_box    = show_frame or solid_bg
+    local border_sz  = show_frame and 1 or 0
+    local radius     = has_box and math.floor(Screen:scaleBySize(12) * scale) or 0
+    local border_color = Blitbuffer.gray(0.72)
+    if ok_ss and SUIStyle then
+        border_color = SUIStyle.getThemeColor("separator") or border_color
+    end
+    local bg_color = nil
+    if solid_bg then
+        bg_color = (ok_ss and SUIStyle and SUIStyle.getThemeColor("bg")) or Blitbuffer.COLOR_WHITE
+    end
+
     return FrameContainer:new{
-        bordersize    = 0, padding = 0,
+        bordersize    = border_sz,
+        radius        = radius,
+        color         = border_color,
+        background    = bg_color,
+        padding       = 0,
         padding_left  = PAD, padding_right = PAD,
+        padding_top   = has_box and PAD or 0,
+        padding_bottom= has_box and PAD or 0,
         rows,
     }
 end
@@ -552,12 +591,19 @@ end
 function M.getHeight(_ctx)
     local n = (showAnnual() and 1 or 0) + (showDaily() and 1 or 0)
     if n == 0 then return 0 end
+    local pfx = _ctx and _ctx.pfx or ""
     local label_h = require("sui_config").getScaledLabelH()
+    local h = 0
     if isCompact() then
-        return label_h + _compactRowsHeight(n, _compactDims(Config.getModuleScale("reading_goals", _ctx and _ctx.pfx)))
+        h = _compactRowsHeight(n, _compactDims(Config.getModuleScale("reading_goals", pfx)))
+    else
+        local d = _scaledDims(Config.getModuleScale("reading_goals", pfx))
+        h = n * d.goal_row_h + (n == 2 and d.row_gap or 0)
     end
-    local d = _scaledDims(Config.getModuleScale("reading_goals", _ctx and _ctx.pfx))
-    return label_h + n * d.goal_row_h + (n == 2 and d.row_gap or 0)
+    if SUISettings:isTrue(pfx .. "reading_goals_show_frame") or SUISettings:isTrue(pfx .. "reading_goals_solid_bg") then
+        h = h + PAD * 2
+    end
+    return label_h + h
 end
 
 -- Builds the scale menu item for the settings menu
@@ -579,7 +625,7 @@ end
 function M.getMenuItems(ctx_menu)
     local refresh = ctx_menu.refresh
     local _lc     = ctx_menu._
-    local N_lc    = _lc.ngettext
+    local N_lc    = ctx_menu.N_
     local scale_item = _makeScaleItem(ctx_menu)
     scale_item.separator = true
     return {
@@ -590,7 +636,7 @@ function M.getMenuItems(ctx_menu)
                 checked_func = function() return not isCompact() end,
                 keep_menu_open = true,
                 callback = function()
-                    G_reader_settings:saveSetting(LAYOUT_KEY, "default")
+                    SUISettings:saveSetting(LAYOUT_KEY, "default")
                     refresh()
                 end },
               { text         = _lc("Compact"),
@@ -598,7 +644,7 @@ function M.getMenuItems(ctx_menu)
                 checked_func = function() return isCompact() end,
                 keep_menu_open = true,
                 callback = function()
-                    G_reader_settings:saveSetting(LAYOUT_KEY, "compact")
+                    SUISettings:saveSetting(LAYOUT_KEY, "compact")
                     refresh()
                 end },
           },
@@ -606,11 +652,29 @@ function M.getMenuItems(ctx_menu)
         },
         scale_item,
         Config.makeLabelToggleItem("reading_goals", _("Reading Goals"), refresh, _lc),
+        {
+            text           = _lc("Frame"),
+            checked_func   = function() return SUISettings:isTrue(ctx_menu.pfx .. "reading_goals_show_frame") end,
+            keep_menu_open = true,
+            callback       = function()
+                SUISettings:saveSetting(ctx_menu.pfx .. "reading_goals_show_frame", not SUISettings:isTrue(ctx_menu.pfx .. "reading_goals_show_frame"))
+                refresh()
+            end,
+        },
+        {
+            text           = _lc("Solid Background"),
+            checked_func   = function() return SUISettings:isTrue(ctx_menu.pfx .. "reading_goals_solid_bg") end,
+            keep_menu_open = true,
+            callback       = function()
+                SUISettings:saveSetting(ctx_menu.pfx .. "reading_goals_solid_bg", not SUISettings:isTrue(ctx_menu.pfx .. "reading_goals_solid_bg"))
+                refresh()
+            end,
+        },
         { text         = _lc("Annual Goal"),
           checked_func = function() return showAnnual() end,
           keep_menu_open = true,
           callback = function()
-              G_reader_settings:saveSetting(SHOW_ANNUAL, not showAnnual())
+              SUISettings:saveSetting(SHOW_ANNUAL, not showAnnual())
               refresh()
           end },
         { text_func = function()
@@ -631,7 +695,7 @@ function M.getMenuItems(ctx_menu)
           checked_func = function() return showDaily() end,
           keep_menu_open = true,
           callback = function()
-              G_reader_settings:saveSetting(SHOW_DAILY, not showDaily())
+              SUISettings:saveSetting(SHOW_DAILY, not showDaily())
               refresh()
           end },
         { text_func = function()

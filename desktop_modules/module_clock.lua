@@ -11,12 +11,15 @@ local Geom            = require("ui/geometry")
 local TextWidget      = require("ui/widget/textwidget")
 local VerticalGroup   = require("ui/widget/verticalgroup")
 local VerticalSpan    = require("ui/widget/verticalspan")
+local LeftContainer   = require("ui/widget/container/leftcontainer")
+local RightContainer  = require("ui/widget/container/rightcontainer")
 local Screen          = Device.screen
-local _               = require("gettext")
+local _ = require("sui_i18n").translate
 
 local UI           = require("sui_core")
 local UIManager    = require("ui/uimanager")
 local Config       = require("sui_config")
+local SUISettings = require("sui_store")
 local PAD          = UI.PAD
 local PAD2         = UI.PAD2
 local CLR_TEXT_SUB = UI.CLR_TEXT_SUB
@@ -72,29 +75,71 @@ local _BASE_DATE_GAP      = Screen:scaleBySize(19)
 local _BASE_DATE_FS       = Screen:scaleBySize(11)
 local _BASE_BATT_FS       = Screen:scaleBySize(10)
 local _BASE_BATT_H        = Screen:scaleBySize(15)
-local _BASE_BATT_GAP      = Screen:scaleBySize(6)
+local _BASE_BATT_GAP      = Screen:scaleBySize(19)
 local _BASE_BOT_PAD_EXTRA = Screen:scaleBySize(4)
 
 -- ---------------------------------------------------------------------------
 -- Settings keys
 -- ---------------------------------------------------------------------------
 
-local SETTING_ON      = "clock_enabled"   -- pfx .. "clock_enabled"
-local SETTING_DATE    = "clock_date"      -- pfx .. "clock_date"    (default ON)
-local SETTING_BATTERY = "clock_battery"   -- pfx .. "clock_battery" (default ON)
+local SETTING_ON        = "clock_enabled"    -- pfx .. "clock_enabled"
+local SETTING_DATE      = "clock_date"       -- pfx .. "clock_date"      (default ON)
+local SETTING_BATTERY   = "clock_battery"    -- pfx .. "clock_battery"   (default ON)
+local SETTING_DATE_GAP  = "clock_date_gap"   -- pfx .. "clock_date_gap"  (integer %, default 100)
+local SETTING_BATT_GAP  = "clock_batt_gap"   -- pfx .. "clock_batt_gap"  (integer %, default 100)
+local SETTING_ALIGN     = "clock_align"      -- pfx .. "clock_align"     (default "center")
+
+local ALIGN_VALUES = { "left", "center", "right" }
+
+local function getAlignment(pfx)
+    local v = SUISettings:readSetting(pfx .. SETTING_ALIGN)
+    for _, a in ipairs(ALIGN_VALUES) do if a == v then return v end end
+    return "center"  -- default
+end
+
+local function setAlignment(pfx, val)
+    SUISettings:saveSetting(pfx .. SETTING_ALIGN, val)
+end
+
+local function alignLabel(align, _lc)
+    if align == "left"  then return _lc("Left")  end
+    if align == "right" then return _lc("Right") end
+    return _lc("Center")
+end
+
+local ELEM_GAP_MIN  = 0
+local ELEM_GAP_MAX  = 300
+local ELEM_GAP_STEP = 10
+local ELEM_GAP_DEF  = 100
+
+local function _clampElemGap(n)
+    return math.max(ELEM_GAP_MIN, math.min(ELEM_GAP_MAX, math.floor(n)))
+end
+
+local function getDateGapPct(pfx)
+    local v = SUISettings:readSetting(pfx .. SETTING_DATE_GAP)
+    local n = tonumber(v)
+    return n and _clampElemGap(n) or ELEM_GAP_DEF
+end
+
+local function getBattGapPct(pfx)
+    local v = SUISettings:readSetting(pfx .. SETTING_BATT_GAP)
+    local n = tonumber(v)
+    return n and _clampElemGap(n) or ELEM_GAP_DEF
+end
 
 local function isClockEnabled(pfx)
-    local v = G_reader_settings:readSetting(pfx .. SETTING_ON)
+    local v = SUISettings:readSetting(pfx .. SETTING_ON)
     return v ~= false   -- default ON
 end
 
 local function isDateEnabled(pfx)
-    local v = G_reader_settings:readSetting(pfx .. SETTING_DATE)
+    local v = SUISettings:readSetting(pfx .. SETTING_DATE)
     return v ~= false   -- default ON
 end
 
 local function isBattEnabled(pfx)
-    local v = G_reader_settings:readSetting(pfx .. SETTING_BATTERY)
+    local v = SUISettings:readSetting(pfx .. SETTING_BATTERY)
     return v ~= false   -- default ON
 end
 
@@ -156,11 +201,12 @@ local function build(w, pfx, vspan_pool)
     local clock_w       = math.floor(_BASE_CLOCK_W       * scale)
     local clock_fs      = math.max(10, math.floor(_BASE_CLOCK_FS  * scale))
     local date_h        = math.max(8,  math.floor(_BASE_DATE_H    * scale))
-    local date_gap      = math.max(2,  math.floor(_BASE_DATE_GAP  * scale))
+    local date_gap      = math.max(0,  math.floor(_BASE_DATE_GAP  * scale * getDateGapPct(pfx) / 100))
+    local batt_gap      = math.max(0,  math.floor(_BASE_BATT_GAP  * scale * getBattGapPct(pfx) / 100))
     local date_fs       = math.max(8,  math.floor(_BASE_DATE_FS   * scale))
     local batt_fs       = math.max(7,  math.floor(_BASE_BATT_FS   * scale))
     local batt_h        = math.max(7,  math.floor(_BASE_BATT_H    * scale))
-    local batt_gap      = math.max(2,  math.floor(_BASE_BATT_GAP  * scale))
+
     local bot_pad_extra = math.floor(_BASE_BOT_PAD_EXTRA * scale)
 
     local show_clock = isClockEnabled(pfx)
@@ -168,42 +214,59 @@ local function build(w, pfx, vspan_pool)
     local show_batt  = isBattEnabled(pfx)
     local inner_w    = w - PAD * 2
 
-    local vg = VerticalGroup:new{ align = "center" }
+    -- Theme: when fg is set, use it for sub-text; otherwise fall back to CLR_TEXT_SUB.
+    local ok_ss, SUIStyle  = pcall(require, "sui_style")
+    local theme_fg         = ok_ss and SUIStyle and SUIStyle.getThemeColor("fg")
+    local theme_secondary  = ok_ss and SUIStyle and SUIStyle.getThemeColor("text_secondary")
+    local sub_fg           = theme_secondary or theme_fg or CLR_TEXT_SUB
+
+    local align = getAlignment(pfx)
+    local ContainerClass = CenterContainer
+    if align == "left" then ContainerClass = LeftContainer
+    elseif align == "right" then ContainerClass = RightContainer end
+
+    local vg = VerticalGroup:new{ align = align }
+
+    local function wrapText(wgt)
+        if not wgt.dimen then wgt.dimen = wgt:getSize() end
+        return wgt
+    end
 
     -- Clock
     if show_clock then
-        vg[#vg+1] = CenterContainer:new{
+        vg[#vg+1] = ContainerClass:new{
             dimen = Geom:new{ w = inner_w, h = clock_w },
-            TextWidget:new{
-                text = datetime.secondsToHour(os.time(), G_reader_settings:isTrue("twelve_hour_clock")),
-                face = Font:getFace("smallinfofont", clock_fs),
-                bold = true,
-            },
+            wrapText(UI.makeColoredText{
+                text    = datetime.secondsToHour(os.time(), G_reader_settings:isTrue("twelve_hour_clock")),
+                face    = Font:getFace("smallinfofont", clock_fs),
+                bold    = true,
+                fgcolor = theme_fg,   -- nil → KOReader default (black); honours theme palette
+            }),
         }
     end
 
     if show_date then
         if #vg > 0 then vg[#vg+1] = _vspan(date_gap, vspan_pool) end
-        vg[#vg+1] = CenterContainer:new{
+        vg[#vg+1] = ContainerClass:new{
             dimen = Geom:new{ w = inner_w, h = date_h },
-            TextWidget:new{
+            wrapText(UI.makeColoredText{
                 text    = _localDate(),
                 face    = Font:getFace("smallinfofont", date_fs),
-                fgcolor = CLR_TEXT_SUB,
-            },
+                fgcolor = sub_fg,
+            }),
         }
     end
 
     if show_batt then
         if #vg > 0 then vg[#vg+1] = _vspan(batt_gap, vspan_pool) end
         local lvl, charging = _battInfo()
-        vg[#vg+1] = CenterContainer:new{
+        vg[#vg+1] = ContainerClass:new{
             dimen = Geom:new{ w = inner_w, h = batt_h },
-            TextWidget:new{
+            wrapText(UI.makeColoredText{
                 text    = _battText(lvl, charging),
                 face    = Font:getFace("smallinfofont", batt_fs),
-                fgcolor = CLR_TEXT_SUB,
-            },
+                fgcolor = sub_fg,
+            }),
         }
     end
 
@@ -234,13 +297,13 @@ end
 
 function M.setEnabled(pfx, on)
     if not on then
-        G_reader_settings:saveSetting(pfx .. SETTING_ON, false)
-        G_reader_settings:saveSetting(pfx .. SETTING_DATE, false)
-        G_reader_settings:saveSetting(pfx .. SETTING_BATTERY, false)
+        SUISettings:saveSetting(pfx .. SETTING_ON, false)
+        SUISettings:saveSetting(pfx .. SETTING_DATE, false)
+        SUISettings:saveSetting(pfx .. SETTING_BATTERY, false)
     else
-        G_reader_settings:saveSetting(pfx .. SETTING_ON, true)
-        G_reader_settings:saveSetting(pfx .. SETTING_DATE, true)
-        G_reader_settings:saveSetting(pfx .. SETTING_BATTERY, true)
+        SUISettings:saveSetting(pfx .. SETTING_ON, true)
+        SUISettings:saveSetting(pfx .. SETTING_DATE, true)
+        SUISettings:saveSetting(pfx .. SETTING_BATTERY, true)
     end
 end
 
@@ -275,10 +338,18 @@ local function _tick()
     -- that keeps firing throughout the entire suspend period.
     -- HomescreenWidget:onResume calls ClockMod.scheduleRefresh() to restart the
     -- chain on wakeup — no action needed here.
-    -- NOTE: hs._suspended is set by HomescreenWidget:onSuspend(). The field
-    -- _simpleui_suspended lives on the SimpleUIPlugin, not on the widget —
-    -- checking it here was a dead guard (always nil on hs).
-    if hs._suspended then
+    --
+    -- Two complementary guards:
+    -- • hs._suspended — set by HomescreenWidget:onSuspend() when the Suspend
+    --   event reaches the widget via broadcastEvent.
+    -- • plugin._simpleui_suspended — set by SimpleUIPlugin:onSuspend(), which
+    --   runs in the same broadcastEvent pass but may arrive before or after the
+    --   widget handler depending on stack order. Checking both closes the race
+    --   window where the UIManager has already dequeued this timer for execution
+    --   in the current tick before either flag was set.
+    local FM = package.loaded["apps/filemanager/filemanager"]
+    local plugin = FM and FM.instance and FM.instance._simpleui_plugin
+    if hs._suspended or (plugin and plugin._simpleui_suspended) or Device.screen_saver_mode then
         return
     end
 
@@ -337,7 +408,7 @@ local function _tick()
             else
                 body[idx] = new_widget
             end
-            UIManager:setDirty(hs._navbar_container, "ui")
+            UIManager:setDirty(hs, "ui")
             swapped = true
         end
     end
@@ -352,7 +423,7 @@ local function _tick()
         if idx ~= nil and hs._navbar_container then
             local ok = pcall(function()
                 hs:_updatePage(true)
-                UIManager:setDirty(hs._navbar_container, "ui")
+                UIManager:setDirty(hs, "ui")
             end)
             if not ok then _hs_widget = nil; return end
         end
@@ -368,11 +439,8 @@ local function _tick()
     -- os.time() at the same moment and calculate the same next-tick delay.
     -- After this call, both chains reschedule to the identical next boundary.
     --
-    -- Access the plugin via FM.instance._simpleui_plugin — the same pattern used
-    -- in sui_bottombar.lua. Guard against topbar being disabled or FM not yet ready.
+    -- `plugin` was resolved above for the suspend guard — reuse it here.
     -- ---------------------------------------------------------------------------
-    local FM = package.loaded["apps/filemanager/filemanager"]
-    local plugin = FM and FM.instance and FM.instance._simpleui_plugin
     if plugin and not plugin._simpleui_suspended then
         local Topbar = package.loaded["sui_topbar"]
         if Topbar then
@@ -431,9 +499,10 @@ function M.getHeight(ctx)
     local scale     = Config.getModuleScale("clock", ctx.pfx)
     local clock_w   = math.floor(_BASE_CLOCK_W   * scale)
     local date_h    = math.max(8, math.floor(_BASE_DATE_H   * scale))
-    local date_gap  = math.max(2, math.floor(_BASE_DATE_GAP * scale))
+    local date_gap  = math.max(0, math.floor(_BASE_DATE_GAP * scale * getDateGapPct(ctx.pfx) / 100))
+    local batt_gap  = math.max(0, math.floor(_BASE_BATT_GAP * scale * getBattGapPct(ctx.pfx) / 100))
     local batt_h    = math.max(7, math.floor(_BASE_BATT_H   * scale))
-    local batt_gap  = math.max(2, math.floor(_BASE_BATT_GAP * scale))
+
 
     local h_base      = PAD * 2 + PAD2
     local show_clock  = isClockEnabled(ctx.pfx)
@@ -473,7 +542,7 @@ function M.getMenuItems(ctx_menu)
     local _lc     = ctx_menu._
 
     local function toggle(key, current)
-        G_reader_settings:saveSetting(pfx .. key, not current)
+        SUISettings:saveSetting(pfx .. key, not current)
         refresh()
     end
 
@@ -497,6 +566,95 @@ function M.getMenuItems(ctx_menu)
             callback       = function() toggle(SETTING_BATTERY, isBattEnabled(pfx)) end,
         },
         _makeScaleItem(ctx_menu),
+        {
+            text_func = function()
+                return _lc("Alignment") .. " — " .. alignLabel(getAlignment(pfx), _lc)
+            end,
+            separator      = true,
+            sub_item_table = {
+                {
+                    text           = _lc("Left"),
+                    radio          = true,
+                    checked_func   = function() return getAlignment(pfx) == "left" end,
+                    keep_menu_open = true,
+                    callback       = function() setAlignment(pfx, "left"); refresh() end,
+                },
+                {
+                    text           = _lc("Center"),
+                    radio          = true,
+                    checked_func   = function() return getAlignment(pfx) == "center" end,
+                    keep_menu_open = true,
+                    callback       = function() setAlignment(pfx, "center"); refresh() end,
+                },
+                {
+                    text           = _lc("Right"),
+                    radio          = true,
+                    checked_func   = function() return getAlignment(pfx) == "right" end,
+                    keep_menu_open = true,
+                    callback       = function() setAlignment(pfx, "right"); refresh() end,
+                },
+            },
+        },
+        {
+            text_func      = function()
+                local pct = getDateGapPct(pfx)
+                return pct == ELEM_GAP_DEF
+                    and _lc("Date Spacing")
+                    or  string.format("%s (%d%%)", _lc("Date Spacing"), pct)
+            end,
+            enabled_func   = function() return isDateEnabled(pfx) end,
+            keep_menu_open = true,
+            callback       = function()
+                local SpinWidget = require("ui/widget/spinwidget")
+                local UIManager_ = require("ui/uimanager")
+                UIManager_:show(SpinWidget:new{
+                    title_text    = _lc("Date Spacing"),
+                    info_text     = _lc("Vertical space between the clock and the date.\n100% is the default spacing."),
+                    value         = getDateGapPct(pfx),
+                    value_min     = ELEM_GAP_MIN,
+                    value_max     = ELEM_GAP_MAX,
+                    value_step    = ELEM_GAP_STEP,
+                    unit          = "%",
+                    ok_text       = _lc("Apply"),
+                    cancel_text   = _lc("Cancel"),
+                    default_value = ELEM_GAP_DEF,
+                    callback      = function(spin)
+                        SUISettings:saveSetting(pfx .. SETTING_DATE_GAP, _clampElemGap(spin.value))
+                        refresh()
+                    end,
+                })
+            end,
+        },
+        {
+            text_func      = function()
+                local pct = getBattGapPct(pfx)
+                return pct == ELEM_GAP_DEF
+                    and _lc("Battery Spacing")
+                    or  string.format("%s (%d%%)", _lc("Battery Spacing"), pct)
+            end,
+            enabled_func   = function() return isBattEnabled(pfx) end,
+            keep_menu_open = true,
+            callback       = function()
+                local SpinWidget = require("ui/widget/spinwidget")
+                local UIManager_ = require("ui/uimanager")
+                UIManager_:show(SpinWidget:new{
+                    title_text    = _lc("Battery Spacing"),
+                    info_text     = _lc("Vertical space between the date (or clock) and the battery.\n100% is the default spacing."),
+                    value         = getBattGapPct(pfx),
+                    value_min     = ELEM_GAP_MIN,
+                    value_max     = ELEM_GAP_MAX,
+                    value_step    = ELEM_GAP_STEP,
+                    unit          = "%",
+                    ok_text       = _lc("Apply"),
+                    cancel_text   = _lc("Cancel"),
+                    default_value = ELEM_GAP_DEF,
+                    callback      = function(spin)
+                        SUISettings:saveSetting(pfx .. SETTING_BATT_GAP, _clampElemGap(spin.value))
+                        refresh()
+                    end,
+                })
+            end,
+        },
     }
 end
 

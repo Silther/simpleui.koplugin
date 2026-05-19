@@ -16,7 +16,8 @@ local TextWidget      = require("ui/widget/textwidget")
 local VerticalGroup   = require("ui/widget/verticalgroup")
 local Screen          = Device.screen
 local lfs             = require("libs/libkoreader-lfs")
-local _               = require("gettext")
+local Size            = require("ui/size")
+local _ = require("sui_i18n").translate
 
 local logger = require("logger")
 local _SH = nil
@@ -47,6 +48,7 @@ M.name        = _("New Books")
 M.label       = _("New Books")
 M.enabled_key = "new_books"
 M.default_on  = false  -- opt-in; users enable via Arrange Modules
+M.has_covers  = true   -- activates e-ink dithering and cover poll
 
 function M.reset() _SH = nil end
 
@@ -160,6 +162,11 @@ function M.build(w, ctx)
     local D           = SH.getDims(scale, thumb_scale)
     local label_fs    = math.max(8, math.floor(_BASE_NB_LABEL_FS * scale * lbl_scale))
 
+    local ok_ss, SUIStyle  = pcall(require, "sui_style")
+    local _theme_fg        = ok_ss and SUIStyle and SUIStyle.getThemeColor("fg")
+    local _theme_secondary = ok_ss and SUIStyle and SUIStyle.getThemeColor("text_secondary")
+    local CLR_TEXT_SUB_EFF = _theme_secondary or _theme_fg or CLR_TEXT_SUB
+
     local cols    = math.min(#new_fps, 5)
     local cw      = D.RECENT_W
     local ch      = D.RECENT_H
@@ -169,17 +176,18 @@ function M.build(w, ctx)
     local face    = Font:getFace("smallinfofont", label_fs)
 
     local row = HorizontalGroup:new{ align = "top" }
+    local cover_slots = {}
     for i = 1, cols do
         local fp    = new_fps[i]
         local bd    = SH.getBookData(fp, ctx.prefetched and ctx.prefetched[fp])
-        local cover = SH.getBookCover(fp, cw, ch) or SH.coverPlaceholder(bd.title, cw, ch)
+        local cover = SH.getBookCover(fp, cw, ch) or SH.coverPlaceholder(bd.title, bd.authors, cw, ch)
 
         -- "New" for unread books, read percentage otherwise.
         local label_text
         if (bd.percent or 0) < 0.01 then
             label_text = _("New")
         else
-            label_text = string.format(_("%d%% Read"), (bd.percent or 0) * 100)
+            label_text = string.format(_("%d%% Read"), math.floor((bd.percent or 0) * 100 + 0.5))
         end
 
         local cell = VerticalGroup:new{
@@ -188,16 +196,19 @@ function M.build(w, ctx)
             SH.vspan(D.RB_GAP1, ctx.vspan_pool),
             SH.progressBar(cw, bd.percent, D.RB_BAR_H),
             SH.vspan(D.RB_GAP2, ctx.vspan_pool),
-            TextWidget:new{
+            UI.makeColoredText{
                 text      = label_text,
                 face      = face,
                 bold      = true,
-                fgcolor   = CLR_TEXT_SUB,
+                fgcolor   = CLR_TEXT_SUB_EFF,
                 width     = cw,
                 height    = D.RB_LABEL_H,
                 alignment = "center",
             },
         }
+
+        -- cover is at cell[1]
+        cover_slots[#cover_slots+1] = { container = cell, idx = 1, fp = fp, w = cw, h = ch, align = nil, stretch = 0 }
 
         local tappable = InputContainer:new{
             dimen    = Geom:new{ w = cw, h = D.RECENT_CELL_H },
@@ -222,17 +233,57 @@ function M.build(w, ctx)
         row[#row + 1] = tappable
     end
 
-    return FrameContainer:new{
-        bordersize = 0, padding = PAD, padding_top = 0, padding_bottom = 0,
+    local show_frame = SUISettings:isTrue(ctx.pfx .. "new_books_show_frame")
+    local solid_bg   = SUISettings:isTrue(ctx.pfx .. "new_books_solid_bg")
+    local has_box    = show_frame or solid_bg
+    local border_sz  = show_frame and 1 or 0
+    local radius     = has_box and math.floor(Screen:scaleBySize(12) * scale) or 0
+    local border_color = Blitbuffer.gray(0.72)
+    if ok_ss and SUIStyle then
+        border_color = SUIStyle.getThemeColor("separator") or border_color
+    end
+    local bg_color = nil
+    if solid_bg then
+        bg_color = (ok_ss and SUIStyle and SUIStyle.getThemeColor("bg")) or Blitbuffer.COLOR_WHITE
+    end
+
+    local result = FrameContainer:new{
+        bordersize = border_sz,
+        radius     = radius,
+        color      = border_color,
+        background = bg_color,
+        padding = PAD, padding_top = has_box and PAD or 0, padding_bottom = has_box and PAD or 0,
         row,
     }
+    result._cover_slots = cover_slots
+    return result
+end
+
+function M.updateCovers(widget, _ctx)
+    if not widget or not widget._cover_slots then return true end
+    local SH = getSH()
+    if not SH then return true end
+    local all_done = true
+    for _, slot in ipairs(widget._cover_slots) do
+        local new_cover = SH.getBookCover(slot.fp, slot.w, slot.h, slot.align, slot.stretch)
+        if new_cover then
+            slot.container[slot.idx] = new_cover
+        elseif not Config.isCoverMissing(slot.fp) then
+            all_done = false
+        end
+    end
+    return all_done
 end
 
 function M.getHeight(_ctx)
     local SH = getSH()
     local D  = SH.getDims(Config.getModuleScale("new_books", _ctx and _ctx.pfx),
                            Config.getThumbScale("new_books", _ctx and _ctx.pfx))
-    return require("sui_config").getScaledLabelH() + D.RECENT_CELL_H
+    local h = D.RECENT_CELL_H
+    if SUISettings:isTrue(_ctx and _ctx.pfx .. "new_books_show_frame") or SUISettings:isTrue(_ctx and _ctx.pfx .. "new_books_solid_bg") then
+        h = h + PAD * 2
+    end
+    return require("sui_config").getScaledLabelH() + h
 end
 
 -- ---------------------------------------------------------------------------
@@ -277,7 +328,25 @@ function M.getMenuItems(ctx_menu)
         set       = function(v) Config.setItemLabelScale(v, "new_books", ctx_menu.pfx) end,
         refresh   = ctx_menu.refresh,
     })
-    return { _makeScaleItem(ctx_menu), label_item, Config.makeLabelToggleItem("new_books", _("New Books"), ctx_menu.refresh, _lc), _makeThumbScaleItem(ctx_menu) }
+    local frame_item = {
+        text           = _lc("Frame"),
+        checked_func   = function() return SUISettings:isTrue(ctx_menu.pfx .. "new_books_show_frame") end,
+        keep_menu_open = true,
+        callback       = function()
+            SUISettings:saveSetting(ctx_menu.pfx .. "new_books_show_frame", not SUISettings:isTrue(ctx_menu.pfx .. "new_books_show_frame"))
+            ctx_menu.refresh()
+        end,
+    }
+    local solid_bg_item = {
+        text           = _lc("Solid Background"),
+        checked_func   = function() return SUISettings:isTrue(ctx_menu.pfx .. "new_books_solid_bg") end,
+        keep_menu_open = true,
+        callback       = function()
+            SUISettings:saveSetting(ctx_menu.pfx .. "new_books_solid_bg", not SUISettings:isTrue(ctx_menu.pfx .. "new_books_solid_bg"))
+            ctx_menu.refresh()
+        end,
+    }
+    return { _makeScaleItem(ctx_menu), label_item, Config.makeLabelToggleItem("new_books", _("New Books"), ctx_menu.refresh, _lc), frame_item, solid_bg_item, _makeThumbScaleItem(ctx_menu) }
 end
 
 return M

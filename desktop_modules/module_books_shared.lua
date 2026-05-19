@@ -1,8 +1,9 @@
 -- module_books_shared.lua — Simple UI
--- Helpers partilhados pelos módulos Currently Reading e Recent Books:
+-- Helpers shared by the Currently Reading and Recent Books modules:
 -- cover loading, book data, progress bar, prefetch, formatTimeLeft.
--- Não é um módulo — não tem id nem build(). Apenas utilitários partilhados.
+-- Not a module — no id or build(). Pure shared utilities.
 
+local BD             = require("ui/bidi")
 local Blitbuffer      = require("ffi/blitbuffer")
 local CenterContainer = require("ui/widget/container/centercontainer")
 local Device          = require("device")
@@ -11,20 +12,69 @@ local FrameContainer  = require("ui/widget/container/framecontainer")
 local Geom            = require("ui/geometry")
 local LineWidget      = require("ui/widget/linewidget")
 local OverlapGroup    = require("ui/widget/overlapgroup")
+local Size            = require("ui/size")
+local TextBoxWidget   = require("ui/widget/textboxwidget")
 local TextWidget      = require("ui/widget/textwidget")
+local VerticalGroup   = require("ui/widget/verticalgroup")
 local VerticalSpan    = require("ui/widget/verticalspan")
 local Screen          = Device.screen
 local lfs             = require("libs/libkoreader-lfs")
+local util            = require("util")
 local Config          = require("sui_config")
 
+local math_floor = math.floor
+local math_max   = math.max
+local math_min   = math.min
+
 local SH = {}
+
+-- ---------------------------------------------------------------------------
+-- applyCustomProps — overlay custom_metadata.lua overrides onto doc_props.
+--
+-- KOReader stores user-edited title/author in a *separate* file called
+-- custom_metadata.lua (next to the main metadata.*.lua sidecar).  The
+-- structure inside it is:
+--   custom_props = { title = "...", authors = "..." }   <- user overrides
+--   doc_props    = { title = "...", authors = "..." }   <- original copy
+--
+-- DS.open() only reads the main sidecar, so ds:readSetting("doc_props")
+-- always returns the original (unedited) values.  We must open
+-- custom_metadata.lua separately and let its custom_props win.
+--
+-- This mirrors what BookInfo.extendProps() does in KOReader core, which is
+-- why History and the library show the correct custom values while SimpleUI
+-- homescreen modules (Currently Reading, Recent) showed the originals.
+-- ---------------------------------------------------------------------------
+local _DS_for_custom = nil
+local function _getDS()
+    if not _DS_for_custom then
+        local ok, ds = pcall(require, "docsettings")
+        if ok then _DS_for_custom = ds end
+    end
+    return _DS_for_custom
+end
+
+local function applyCustomProps(fp, title, authors)
+    local DS = _getDS()
+    if not DS then return title, authors end
+    -- findCustomMetadataFile is an instance method (:), so pass DS as self + fp as arg.
+    local ok, custom_file = pcall(DS.findCustomMetadataFile, DS, fp)
+    if not ok or not custom_file then return title, authors end
+    -- openSettingsFile is a STATIC function (.), not an instance method.
+    -- Correct call: DS.openSettingsFile(custom_file) — do NOT pass DS as first arg.
+    local ok2, cs = pcall(DS.openSettingsFile, custom_file)
+    if not ok2 or not cs then return title, authors end
+    local custom_props = cs:readSetting("custom_props") or {}
+    return custom_props.title   or title,
+           custom_props.authors or authors
+end
 
 -- ---------------------------------------------------------------------------
 -- Base dimensions — computed once at load time from device DPI.
 -- These are the 100%-scale reference values; never modify them at runtime.
 -- ---------------------------------------------------------------------------
 local _BASE_COVER_W  = Screen:scaleBySize(122)
-local _BASE_COVER_H  = math.floor(Screen:scaleBySize(122) * 3 / 2)
+local _BASE_COVER_H  = math_floor(Screen:scaleBySize(122) * 3 / 2)
 local _BASE_RECENT_W = Screen:scaleBySize(75)
 local _BASE_RECENT_H = Screen:scaleBySize(112)
 local _BASE_RB_GAP1    = Screen:scaleBySize(4)
@@ -78,17 +128,17 @@ function SH.getDims(scale, thumb_scale)
         }
     end
     -- Text/bar/gap dims scale with `scale` only — unaffected by thumb_scale.
-    local g1  = math.max(1, math.floor(_BASE_RB_GAP1    * scale))
-    local bh  = math.max(1, math.floor(_BASE_RB_BAR_H   * scale))
-    local g2  = math.max(1, math.floor(_BASE_RB_GAP2    * scale))
-    local lh  = math.max(1, math.floor(_BASE_RB_LABEL_H * scale))
+    local g1  = math_max(1, math_floor(_BASE_RB_GAP1    * scale))
+    local bh  = math_max(1, math_floor(_BASE_RB_BAR_H   * scale))
+    local g2  = math_max(1, math_floor(_BASE_RB_GAP2    * scale))
+    local lh  = math_max(1, math_floor(_BASE_RB_LABEL_H * scale))
     -- Cover dims scale with the combined scale (scale × thumb_scale).
-    local rh  = math.floor(_BASE_RECENT_H * cs)
+    local rh  = math_floor(_BASE_RECENT_H * cs)
     -- RECENT_CELL_H = cover height + bar + gaps + label — each part scaled independently.
     return {
-        COVER_W       = math.floor(_BASE_COVER_W  * cs),
-        COVER_H       = math.floor(_BASE_COVER_H  * cs),
-        RECENT_W      = math.floor(_BASE_RECENT_W * cs),
+        COVER_W       = math_floor(_BASE_COVER_W  * cs),
+        COVER_H       = math_floor(_BASE_COVER_H  * cs),
+        RECENT_W      = math_floor(_BASE_RECENT_W * cs),
         RECENT_H      = rh,
         RB_GAP1       = g1,
         RB_BAR_H      = bh,
@@ -115,11 +165,25 @@ function SH.vspan(px, pool)
 end
 
 -- ---------------------------------------------------------------------------
+-- pctStr — canonical percentage formatter for book-progress values.
+--
+-- Uses string.format("%.0f", …) which delegates rounding to the C runtime
+-- (round-half-away-from-zero on all platforms KOReader targets).  This is
+-- correct for progress values such as 0.995 → "100%", 0.994 → "99%".
+--
+-- Always use this instead of math.floor(pct * 100) to avoid truncation bugs
+-- (e.g. 0.569 stored as 0.5689999… truncates to 56 instead of rounding to 57).
+-- ---------------------------------------------------------------------------
+function SH.pctStr(pct)
+    return string.format("%.0f%%", (pct or 0) * 100)
+end
+
+-- ---------------------------------------------------------------------------
 -- progressBar
 -- ---------------------------------------------------------------------------
 function SH.progressBar(w, pct, bh)
     bh = bh or Screen:scaleBySize(4)
-    local fw = math.max(0, math.floor(w * math.min(pct or 0, 1.0)))
+    local fw = math_max(0, math_floor(w * math_min(pct or 0, 1.0)))
     if fw <= 0 then
         return LineWidget:new{ dimen = Geom:new{ w = w, h = bh }, background = _CLR_BAR_BG }
     end
@@ -133,42 +197,155 @@ end
 -- ---------------------------------------------------------------------------
 -- coverPlaceholder
 -- ---------------------------------------------------------------------------
--- Helper function to safely extract first n UTF-8 characters for placeholder text
-local function safeFirstChars(s, n)
-    if not s or n <= 0 then return "" end
-    local chars = {}
-    local i = 1
-    local count = 0
-    while i <= #s and count < n do
-        local byte = s:byte(i)
-        -- Calculate the byte length of the current UTF-8 character
-        local charLen = 1
-        if byte >= 240 then
-            charLen = 4
-        elseif byte >= 224 then
-            charLen = 3
-        elseif byte >= 192 then
-            charLen = 2
-        end
-        chars[#chars + 1] = s:sub(i, i + charLen - 1)
-        count = count + 1
-        i = i + charLen
+-- Renders a FakeCover-style placeholder (mirroring KOReader's coverbrowser
+-- mosaicmenu.lua FakeCover widget) for books that have no cover image.
+-- Displays title and authors as text with decreasing font sizes until they
+-- fit, at the 2:3 proportions used by the homescreen modules.
+--
+-- title   : book title string (or nil — filename used as fallback by callers)
+-- authors : book authors string (or nil)
+-- w, h    : exact pixel dimensions of the cell (should be ~2:3 ratio)
+function SH.coverPlaceholder(title, authors, w, h)
+    -- Backwards-compat: old call sites used (title, w, h) with 3 args.
+    -- Detect by checking whether `authors` is a number (the old w slot).
+    if type(authors) == "number" then
+        h = w; w = authors; authors = nil
     end
-    return table.concat(chars)
-end
+    w = tonumber(w) or 100
+    h = tonumber(h) or 150
 
-function SH.coverPlaceholder(title, w, h)
+    local border = Size.border.thin
+    -- Inner dimensions (FakeCover uses width/height = outer - 2*bordersize,
+    -- since margin=0 and padding=0)
+    local width  = w - 2 * border
+    local height = h - 2 * border
+    -- FakeCover uses 7/8 of width for text to leave lateral breathing room
+    local text_width = math_floor(7 / 8 * width)
+
+    -- BD-wrap title (mirrors FakeCover logic)
+    local bd_wrap_title_as_filename = false
+    if not title then
+        title = authors  -- no title: treat authors string as title fallback
+        authors = nil
+        bd_wrap_title_as_filename = true
+    end
+    if title then
+        -- filename-style cleanup when no authors
+        if not authors then
+            bd_wrap_title_as_filename = true
+            title = title:gsub(" %- ", "\n")
+            title = title:gsub("|", "\n")
+            title = title:gsub("_", " ")
+            title = title:gsub("%.", ".\u{200B}")
+            title = title:gsub("%.\u{200B}(%w%w?%w?%w?%w?)$", "\u{200B}.%1")
+        end
+        title = bd_wrap_title_as_filename and BD.filename(title) or BD.auto(title)
+    end
+    if authors then
+        if authors:find("\n") then
+            local parts = util.splitToArray(authors, "\n")
+            for i = 1, #parts do parts[i] = BD.auto(parts[i]) end
+            if #parts > 3 then
+                parts = { parts[1], parts[2], parts[3] .. " et al." }
+            end
+            authors = table.concat(parts, "\n")
+        else
+            authors = BD.auto(authors)
+        end
+    end
+
+    -- The modules use a 2:3 cover proportion which is narrower than the
+    -- mosaic grid cells FakeCover was designed for. Start with a slightly
+    -- reduced font size so text fits comfortably without many loop iterations.
+    local initial_sizedec = Screen:scaleBySize(4)
+    local sizedec_step    = Screen:scaleBySize(2)
+    local authors_font_max, authors_font_min = 20, 6
+    local title_font_max,   title_font_min   = 24, 10
+    local top_pad    = Size.padding.default
+    local bottom_pad = Size.padding.default
+
+    local authors_wg, title_wg
+    local inter_pad = 0
+    local sizedec   = initial_sizedec
+    local loop2     = false
+
+    while true do
+        if authors_wg then authors_wg:free(true); authors_wg = nil end
+        if title_wg   then title_wg:free(true);   title_wg   = nil end
+
+        local texts_height = 0
+        if authors then
+            authors_wg = TextBoxWidget:new{
+                text      = authors,
+                face      = Font:getFace("cfont", math_max(authors_font_max - sizedec, authors_font_min)),
+                width     = text_width,
+                alignment = "center",
+                bgcolor   = nil,
+                alpha     = true,
+            }
+            texts_height = texts_height + authors_wg:getSize().h
+        end
+        if title then
+            title_wg = TextBoxWidget:new{
+                text      = title,
+                face      = Font:getFace("cfont", math_max(title_font_max - sizedec, title_font_min)),
+                width     = text_width,
+                alignment = "center",
+                bgcolor   = nil,
+                alpha     = true,
+            }
+            texts_height = texts_height + title_wg:getSize().h
+        end
+
+        local free_height = height - texts_height
+        if authors then free_height = free_height - top_pad    end
+        inter_pad = math_floor(free_height / 2)
+
+        local textboxes_ok = not (authors_wg and authors_wg.has_split_inside_word)
+                          and not (title_wg   and title_wg.has_split_inside_word)
+
+        if textboxes_ok and free_height > 0.2 * height then break end
+
+        sizedec = sizedec + sizedec_step
+        if sizedec > 20 + initial_sizedec then
+            if not loop2 then
+                loop2  = true
+                sizedec = initial_sizedec
+                if G_reader_settings:nilOrTrue("use_xtext") then
+                    if title   then title   = title:gsub("_",   "_\u{200B}"):gsub("%.", ".\u{200B}") end
+                    if authors then authors = authors:gsub("_", "_\u{200B}"):gsub("%.", ".\u{200B}") end
+                else
+                    if title   then title   = title:gsub("-",   " "):gsub("_", " ") end
+                    if authors then authors = authors:gsub("-",  " "):gsub("_", " ") end
+                end
+            else
+                break
+            end
+        end
+    end
+
+    local vgroup = VerticalGroup:new{}
+    if authors then
+        table.insert(vgroup, VerticalSpan:new{ width = top_pad })
+        table.insert(vgroup, authors_wg)
+    end
+    table.insert(vgroup, VerticalSpan:new{ width = inter_pad })
+    if title then
+        table.insert(vgroup, title_wg)
+    end
+    table.insert(vgroup, VerticalSpan:new{ width = inter_pad })
+
     return FrameContainer:new{
-        bordersize = 1, color = _CLR_COVER_BORDER,
-        background = _CLR_COVER_BG, padding = 0,
-        dimen      = Geom:new{ w = w, h = h },
+        width      = w,
+        height     = h,
+        bordersize = border,
+        margin     = 0,
+        padding    = 0,
+        color      = _CLR_COVER_BORDER,
+        background = Blitbuffer.COLOR_WHITE,
         CenterContainer:new{
-            dimen = Geom:new{ w = w, h = h },
-            TextWidget:new{
-                text = safeFirstChars(title or "?", 2):upper(),
-                face = Font:getFace("smallinfofont", Screen:scaleBySize(18)),
-                bold = true,
-            },
+            dimen = Geom:new{ w = width, h = height },
+            vgroup,
         },
     }
 end
@@ -178,8 +355,8 @@ end
 -- ---------------------------------------------------------------------------
 function SH.getBookCover(filepath, w, h, align, stretch_limit)
     -- Reserve 1px on each side for the border: request a bb that is 2px smaller.
-    local inner_w = math.max(1, w - 2)
-    local inner_h = math.max(1, h - 2)
+    local inner_w = math_max(1, w - 2)
+    local inner_h = math_max(1, h - 2)
     local bb = Config.getCoverBB(filepath, inner_w, inner_h, align, stretch_limit)
     if not bb then return nil end
     local ok, img = pcall(function()
@@ -207,12 +384,12 @@ end
 -- ---------------------------------------------------------------------------
 function SH.formatTimeLeft(pct, pages, avg_time)
     if not avg_time or avg_time <= 0 or not pct or pct < 0 or not pages then return nil end
-    local remaining = math.floor(pages * (1.0 - pct))
+    local remaining = math_floor(pages * (1.0 - pct))
     if remaining <= 0 then return nil end
-    local secs = math.floor(remaining * avg_time)
+    local secs = math_floor(remaining * avg_time)
     if secs <= 0 then return nil end
-    local h = math.floor(secs / 3600)
-    local m = math.floor((secs % 3600) / 60)
+    local h = math_floor(secs / 3600)
+    local m = math_floor((secs % 3600) / 60)
     if h > 0 and m > 0 then return string.format("%dh %dm", h, m)
     elseif h > 0        then return string.format("%dh", h)
     else                     return string.format("%dm", m) end
@@ -262,6 +439,13 @@ local function _cacheGet(fp)
         _sidecar_cache[fp] = nil
         return nil
     end
+    -- Also invalidate when custom_metadata.lua has changed (user edited title/author).
+    -- custom_mtime is nil when no custom_metadata.lua existed at cache-fill time;
+    -- a new non-nil mtime means the file was just created → invalidate.
+    if e.custom_mtime ~= lfs.attributes(e.custom_path or "", "modification") then
+        _sidecar_cache[fp] = nil
+        return nil
+    end
     return e.data
 end
 
@@ -271,10 +455,23 @@ local function _cachePut(fp, source_candidate, data)
     if not source_candidate then return end
     local mtime = lfs.attributes(source_candidate, "modification")
     if not mtime then return end
+    -- Also record the custom_metadata.lua path and mtime so _cacheGet can
+    -- detect when the user edits title/author via "Book information".
+    local DS_c = _getDS()
+    local custom_path, custom_mtime
+    if DS_c then
+        local ok, cp = pcall(DS_c.findCustomMetadataFile, DS_c, fp)
+        if ok and cp then
+            custom_path  = cp
+            custom_mtime = lfs.attributes(cp, "modification")
+        end
+    end
     _sidecar_cache[fp] = {
         sidecar_path  = source_candidate,
         mtime         = mtime,
         preferred_loc = _prefLoc(),
+        custom_path   = custom_path,
+        custom_mtime  = custom_mtime,
         data          = data,
     }
 end
@@ -322,8 +519,7 @@ function SH.getBookData(filepath, prefetched)
                 md5             = ds:readSetting("partial_md5_checksum")
                 local rp        = ds:readSetting("doc_props") or {}
                 local rs        = ds:readSetting("stats") or {}
-                meta.title      = rp.title
-                meta.authors    = rp.authors
+                meta.title, meta.authors = applyCustomProps(filepath, rp.title, rp.authors)
                 stat_pages      = rs.pages
                 stat_total_time = rs.total_time_in_sec
             end
@@ -375,7 +571,7 @@ end
 -- NOTE: _cover_extraction_pending was removed from SH.
 -- Use Config.cover_extraction_pending (the single source of truth) instead.
 
-function SH.prefetchBooks(show_currently, show_recent, max_recent)
+function SH.prefetchBooks(show_currently, show_recent, max_recent, show_finished)
     max_recent = max_recent or 5
     local state = { current_fp = nil, recent_fps = {}, prefetched_data = {} }
     if not show_currently and not show_recent then return state end
@@ -401,16 +597,30 @@ function SH.prefetchBooks(show_currently, show_recent, max_recent)
                 if DS then
                     local cached = _cacheGet(fp)
                     if cached then
-                        state.prefetched_data[fp] = cached
+                        -- Re-apply custom props on the cache-hit path.
+                        -- The cached title/authors may predate a metadata edit
+                        -- or predate this fix. applyCustomProps is cheap (stat calls only).
+                        local _ct, _ca = applyCustomProps(fp, cached.title, cached.authors)
+                        if _ct ~= cached.title or _ca ~= cached.authors then
+                            -- Clone only when values differ to avoid mutating the shared cache entry.
+                            local patched = {}
+                            for k, v in pairs(cached) do patched[k] = v end
+                            patched.title   = _ct
+                            patched.authors = _ca
+                            state.prefetched_data[fp] = patched
+                        else
+                            state.prefetched_data[fp] = cached
+                        end
                     else
                         local ok2, ds = pcall(DS.open, DS, fp)
                         if ok2 and ds then
                             local rp = ds:readSetting("doc_props") or {}
                             local rs = ds:readSetting("stats") or {}
+                            local _t, _a = applyCustomProps(fp, rp.title, rp.authors)
                             local data = {
                                 percent              = ds:readSetting("percent_finished") or 0,
-                                title                = rp.title,
-                                authors              = rp.authors,
+                                title                = _t,
+                                authors              = _a,
                                 doc_pages            = ds:readSetting("doc_pages"),
                                 partial_md5_checksum = ds:readSetting("partial_md5_checksum"),
                                 stat_pages           = rs.pages,
@@ -437,7 +647,17 @@ function SH.prefetchBooks(show_currently, show_recent, max_recent)
                     if cached then
                         pct = cached.percent
                         book_summary = cached.summary
-                        state.prefetched_data[fp] = cached
+                        -- Re-apply custom props on the cache-hit path.
+                        local _ct, _ca = applyCustomProps(fp, cached.title, cached.authors)
+                        if _ct ~= cached.title or _ca ~= cached.authors then
+                            local patched = {}
+                            for k, v in pairs(cached) do patched[k] = v end
+                            patched.title   = _ct
+                            patched.authors = _ca
+                            state.prefetched_data[fp] = patched
+                        else
+                            state.prefetched_data[fp] = cached
+                        end
                     else
                         local ok2, ds = pcall(DS.open, DS, fp)
                         if ok2 and ds then
@@ -445,10 +665,11 @@ function SH.prefetchBooks(show_currently, show_recent, max_recent)
                             book_summary = ds:readSetting("summary")
                             local rp = ds:readSetting("doc_props") or {}
                             local rs = ds:readSetting("stats") or {}
+                            local _t, _a = applyCustomProps(fp, rp.title, rp.authors)
                             local data = {
                                 percent              = pct,
-                                title                = rp.title,
-                                authors              = rp.authors,
+                                title                = _t,
+                                authors              = _a,
                                 doc_pages            = ds:readSetting("doc_pages"),
                                 partial_md5_checksum = ds:readSetting("partial_md5_checksum"),
                                 stat_pages           = rs.pages,
@@ -463,9 +684,10 @@ function SH.prefetchBooks(show_currently, show_recent, max_recent)
                         end
                     end
                 end
-                -- Exclude books that are 100% read or explicitly marked as complete.
+                -- Exclude books that are 100% read or explicitly marked as complete,
+                -- unless the caller has opted in to showing finished books.
                 local is_complete = type(book_summary) == "table" and book_summary.status == "complete"
-                if pct < 1.0 and not is_complete then
+                if show_finished or (pct < 1.0 and not is_complete) then
                     state.recent_fps[#state.recent_fps + 1] = fp
                 end
             end
