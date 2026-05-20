@@ -26,7 +26,7 @@ local _           = require("sui_i18n").translate
 -- ---------------------------------------------------------------------------
 local GITHUB_OWNER = "Silther"
 local GITHUB_REPO  = "simpleui.koplugin"
-local ASSET_NAME   = "simpleui_bf.koplugin.zip"
+local ASSET_NAME   = "simpleui_bookfusion.koplugin.zip"
 
 local AUTO_CHECK_INTERVAL = 24 * 3600  -- seconds between automatic checks
 
