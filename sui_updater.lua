@@ -73,19 +73,21 @@ local function _currentVersion()
 end
 
 -- Returns true if version `a` is strictly greater than `b`.
--- Supports "v1.2.3", "1.2.3", "1.2.3-beta1" (suffixes are ignored).
+-- Supports "v1.2.3", "1.2.3", "1.2.3.4", "1.2.3-beta1" (suffix ignored).
+-- Walks the longer of the two component lists so 4-part versions like
+-- 1.5.0.2 → 1.5.0.3 compare correctly.
 local function _versionGt(a, b)
     local function parts(v)
         v = (v or ""):match("^v?(.-)[-+]") or (v or ""):match("^v?(.+)$") or ""
         local t = {}
         for n in (v .. "."):gmatch("(%d+)%.") do t[#t + 1] = tonumber(n) or 0 end
-        while #t < 3 do t[#t + 1] = 0 end
         return t
     end
     local pa, pb = parts(a), parts(b)
-    for i = 1, 3 do
-        if pa[i] > pb[i] then return true end
-        if pa[i] < pb[i] then return false end
+    for i = 1, math.max(#pa, #pb) do
+        local x, y = pa[i] or 0, pb[i] or 0
+        if x > y then return true end
+        if x < y then return false end
     end
     return false
 end
